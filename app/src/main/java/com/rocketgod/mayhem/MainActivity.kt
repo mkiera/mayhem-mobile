@@ -18,6 +18,7 @@ import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
@@ -25,7 +26,9 @@ import androidx.core.content.IntentCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.rocketgod.mayhem.core.Apps
 import com.rocketgod.mayhem.core.Geo
 import com.rocketgod.mayhem.core.MayhemApp
@@ -47,10 +50,21 @@ import kotlinx.coroutines.launch
  * or already-attached at launch via enumeration + a permission request), then runs [HackRfOne] on its own
  * thread. Everything after "IQ is flowing" is [com.rocketgod.mayhem.core.SdrEngine] + the Compose screen.
  */
-class MainActivity : ComponentActivity() {
-    private val status = MutableStateFlow("no radio, plug in a HackRF or an RTL-SDR via USB-OTG, or connect one on your network in RADIO")
-    private val connected = MutableStateFlow(false)
-    private var rxThread: Thread? = null
+class MainActivity : ComponentActivity(), Geo.Asker {
+    private val status get() = RadioConnection.status
+    private val connected get() = RadioConnection.connected
+    private var rxThread: Thread?
+        get() = RadioConnection.rxThread
+        set(v) { RadioConnection.rxThread = v }
+    private val locationOff = MutableStateFlow(false)
+    private var askTapped = false
+    private val locationAsk = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
+        Geo.start(this); geoFollow()
+        // Android answers a refused-for-good ask at once, with no dialog: only the app's settings can allow it then
+        if (askTapped && !Geo.granted(this) && r.keys.none { shouldShowRequestPermissionRationale(it) }) locationOff.value = true
+        askTapped = false
+    }
+    override fun askLocation(perms: Array<String>, tapped: Boolean) { askTapped = tapped; locationAsk.launch(perms) }
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
@@ -99,6 +113,9 @@ class MainActivity : ComponentActivity() {
         // first, so a crash anywhere after this leaves a report for the next launch
         CrashReport.install(this)
         super.onCreate(savedInstanceState)
+        RadioConnection.attach(this)
+        // a fresh start with no radio thread left from before shows "no radio", not the last thread's final status
+        if (savedInstanceState == null && !radioUsbRunning() && rxThread?.isAlive != true) { status.value = RadioConnection.NO_RADIO; connected.value = false }
         enableEdgeToEdge()
         hideStatusBar()
         // the auto-pick shows the whole listening band the dial is in, as wide as the band chips show it on this
@@ -151,7 +168,6 @@ class MainActivity : ComponentActivity() {
         com.rocketgod.mayhem.core.Military.init(this)
         com.rocketgod.mayhem.core.atlas.Atlas.init(this)
         com.rocketgod.mayhem.core.Geo.init(this)
-        com.rocketgod.mayhem.core.atlas.Atlas.update(com.rocketgod.mayhem.core.Geo.fix.value ?: com.rocketgod.mayhem.core.Geo.lastKnownPos())
         com.rocketgod.mayhem.core.Gmrs.init(this)
         com.rocketgod.mayhem.core.ham.HamSpots.init(this)
         com.rocketgod.mayhem.core.analyzer.Analyzer.init(filesDir)
@@ -186,6 +202,14 @@ class MainActivity : ComponentActivity() {
             val st by status.collectAsState()
             val c by connected.collectAsState()
             MayhemScreen(status = st, connected = c)
+            val off by locationOff.collectAsState()
+            if (off) com.rocketgod.mayhem.ui.LocationOffDialog(
+                onSettings = {
+                    locationOff.value = false
+                    runCatching { startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.fromParts("package", packageName, null))) }
+                        .onFailure { Diag.log("location: could not open the app settings (${it.message})") }
+                },
+                onDismiss = { locationOff.value = false })
             val report by crash.collectAsState()
             report?.let { r ->
                 com.rocketgod.mayhem.ui.CrashDialog(CrashReport.headline(r),
@@ -218,6 +242,22 @@ class MainActivity : ComponentActivity() {
                 connected.value = p == RtlTcp.Phase.STREAMING
             }
         }
+        // the atlas (agencies, airfields) and the country (Mesh's area) are looked up only for the apps that use them
+        lifecycleScope.launch {
+            combine(Apps.current, Geo.fix) { _, f -> f ?: Geo.lastKnownPos() }.collect { pos ->
+                when (Apps.playing()) {
+                    MayhemApp.FLEET, MayhemApp.AIRBAND, MayhemApp.MILITARY -> com.rocketgod.mayhem.core.atlas.Atlas.update(pos)
+                    MayhemApp.LORA -> pos?.let { Geo.countryFor(it) }
+                    else -> {}
+                }
+            }
+        }
+        // location listens only while the app on screen uses it
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                try { Apps.current.collect { geoFollow() } } finally { Geo.stop() }
+            }
+        }
         // the RADIO panel's RADIOS: switch, disconnect, connect, and the permission request for another radio
         RadioChoice.onDisconnect = {
             RadioChoice.userOff = true
@@ -239,6 +279,8 @@ class MainActivity : ComponentActivity() {
         Geo.request(this)
         AppUpdates.check(this)
     }
+
+    private fun geoFollow() { if (Apps.playing() in GEO_APPS) Geo.start(this) else Geo.stop() }
 
     /** The radio is running, so something is being heard (the launcher listens too): worth a floating window. Transmit is not. */
     private fun pipWanted(): Boolean = connected.value && Apps.playing() != MayhemApp.TRANSMIT
@@ -287,11 +329,6 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) hideStatusBar()
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 7) Geo.start(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -503,23 +540,25 @@ class MainActivity : ComponentActivity() {
         val appCtx = applicationContext
         rxThread = Thread({
             // the USB reads come first: a late one is a lost buffer, whatever the decoders are doing
-            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            // kotlin.runCatching in these threads: the bare one is this.runCatching and would hold the Activity until the radio stops
+            kotlin.runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
             val starts = SdrEngine.streamStarts
-            if (rtl) RtlSdr.run(appCtx, d) { s -> status.value = s } else HackRfOne.run(appCtx, d) { s -> status.value = s }
+            // the thread writes RadioConnection, never this Activity, which a recreation replaces while it runs
+            if (rtl) RtlSdr.run(appCtx, d) { s -> RadioConnection.status.value = s } else HackRfOne.run(appCtx, d) { s -> RadioConnection.status.value = s }
             SdrEngine.onRadio(com.rocketgod.mayhem.core.Radio.Kind.NONE)
-            connected.value = false
+            RadioConnection.connected.value = false
             RadioChoice.running = null
             // a radio that never streamed leaves you with none, so the one before comes back
             if (back != null && SdrEngine.streamStarts == starts && !RadioChoice.userOff) {
                 val me = Thread.currentThread()
                 Thread({
-                    runCatching { me.join(3000) }
-                    runOnUiThread {
-                        if (isDestroyed || radioRunning() || RadioChoice.userOff) return@runOnUiThread
-                        val again = RadioChoice.attached(this).firstOrNull { it.deviceName == back.deviceName } ?: return@runOnUiThread
+                    kotlin.runCatching { me.join(3000) }
+                    RadioConnection.onActivity { a ->
+                        if (a.radioRunning() || RadioChoice.userOff) return@onActivity
+                        val again = RadioChoice.attached(a).firstOrNull { it.deviceName == back.deviceName } ?: return@onActivity
                         Diag.log("${RadioChoice.name(d)} could not be opened; back to ${RadioChoice.name(again)}")
-                        RadioChoice.remember(this, again)
-                        if (HackRfUsb.hasPermission(this, again)) engage(again)
+                        RadioChoice.remember(a, again)
+                        if (HackRfUsb.hasPermission(a, again)) a.engage(again)
                     }
                 }, "radio-back").start()
             }
@@ -533,14 +572,14 @@ class MainActivity : ComponentActivity() {
         val app = applicationContext
         val prev = RadioChoice.running?.takeIf { it != d.deviceName }?.let { n -> RadioChoice.attached(this).firstOrNull { it.deviceName == n } }
         Thread({
-            if (radioUsbRunning() || rxThread?.isAlive == true) { HackRfOne.abort(); RtlSdr.abort(); runCatching { rxThread?.join(3000) } }
-            runOnUiThread {
-                if (isDestroyed) return@runOnUiThread
+            val rx = RadioConnection.rxThread
+            if (HackRfOne.running || RtlSdr.running || rx?.isAlive == true) { HackRfOne.abort(); RtlSdr.abort(); kotlin.runCatching { rx?.join(3000) } }
+            RadioConnection.onActivity { a ->
                 when {
-                    HackRfUsb.isMayhemSerial(d) -> if (HackRfUsb.hasPermission(this, d)) Thread({ HackRfUsb.portapackToHackRf(app, d) }, "portapack-switch").start()
-                        else HackRfUsb.requestPermission(this, d)
-                    HackRfUsb.hasPermission(this, d) -> engage(d, prev)
-                    else -> { askingPermission = true; status.value = "asking for USB permission…"; HackRfUsb.requestPermission(this, d) }
+                    HackRfUsb.isMayhemSerial(d) -> if (HackRfUsb.hasPermission(a, d)) Thread({ HackRfUsb.portapackToHackRf(app, d) }, "portapack-switch").start()
+                        else HackRfUsb.requestPermission(a, d)
+                    HackRfUsb.hasPermission(a, d) -> a.engage(d, prev)
+                    else -> { a.askingPermission = true; RadioConnection.status.value = "asking for USB permission…"; HackRfUsb.requestPermission(a, d) }
                 }
             }
         }, "radio-switch").start()
@@ -561,11 +600,16 @@ class MainActivity : ComponentActivity() {
     private companion object {
         const val ACTION_PIP_MUTE = "com.rocketgod.mayhem.PIP_MUTE"
         const val ACTION_PIP_SKIP = "com.rocketgod.mayhem.PIP_SKIP"
+        // the apps whose screens or decoders read Geo.fix
+        val GEO_APPS = setOf(MayhemApp.ADSB, MayhemApp.AIS, MayhemApp.APRS, MayhemApp.FLEET, MayhemApp.AIRBAND, MayhemApp.MILITARY,
+            MayhemApp.LORA, MayhemApp.SAT, MayhemApp.SONDES, MayhemApp.JS8, MayhemApp.HAM, MayhemApp.ACARS, MayhemApp.VDL2,
+            MayhemApp.HFDL, MayhemApp.UAT, MayhemApp.CELL, MayhemApp.HD, MayhemApp.ERT, MayhemApp.BTLE)
     }
 
     override fun onDestroy() {
         super.onDestroy()
         runCatching { unregisterReceiver(receiver) }
+        RadioConnection.detach(this)
         if (isFinishing) { HackRfOne.abort(); RtlSdr.abort(); RtlTcp.shutdown() }
     }
 
