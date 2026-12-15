@@ -314,7 +314,7 @@ function loadAppVol(): Record<'audio' | 'hd' | 'home', AppVol> {
   const def = { audio: { vol: 1, muted: false }, hd: { vol: 1, muted: false }, home: { vol: 1, muted: false } };
   try {
     const v = JSON.parse(localStorage.getItem('mm.appvol') ?? 'null');
-    if (v) for (const k of ['audio', 'hd', 'home'] as const) if (v[k]) { def[k].vol = Number(v[k].vol) || 1; def[k].muted = !!v[k].muted; }
+    if (v) for (const k of ['audio', 'hd', 'home'] as const) if (v[k]) { const n = v[k].vol; def[k].vol = typeof n === 'number' && Number.isFinite(n) ? Math.min(1.5, Math.max(0, n)) : 1; def[k].muted = !!v[k].muted; }
   } catch { /* storage blocked */ }
   return def;
 }
@@ -385,11 +385,24 @@ let geo: GeoMap | null = null;               // the map of whichever app is open
 function log(line: string): void {
   const t = new Date();
   const ts = `${t.getHours().toString().padStart(2, '0')}:${t.getMinutes().toString().padStart(2, '0')}:${t.getSeconds().toString().padStart(2, '0')}.${t.getMilliseconds().toString().padStart(3, '0')}`;
-  diag.push(`${ts} ${line}`);
-  if (diag.length > 4000) diag.shift();
+  const entry = `${ts} ${line}`;
+  diag.push(entry);
+  const dropped = diag.length > 4000 ? diag.shift() : undefined;
   console.log('[mayhem]', line);
   const el = $('log');
-  if (el && !$('log-panel').hidden) { el.textContent = diag.join('\n'); if (logFollow) el.scrollTop = el.scrollHeight; }
+  if (el && !$('log-panel').hidden) {
+    // the open panel's text is diag.join('\n'): add the new line and cut the oldest rather than rewrite them all
+    el.append(el.firstChild ? `\n${entry}` : entry);
+    if (dropped !== undefined) dropLogHead(el, dropped.length + 1);
+    if (logFollow) el.scrollTop = el.scrollHeight;
+  }
+}
+function dropLogHead(el: HTMLElement, chars: number): void {
+  while (chars > 0 && el.firstChild) {
+    const t = el.firstChild;
+    const len = t.textContent?.length ?? 0;
+    if (len <= chars || !(t instanceof Text)) { chars -= len; t.remove(); } else { t.deleteData(0, chars); chars = 0; }
+  }
 }
 
 /** What a shared log needs in order to mean anything: the build, the browser, the screen and the radio. */
@@ -604,16 +617,19 @@ function setScanning(on: boolean): void {
   state.scanning = on && bookmarks.length > 1;
   if (scanTimer) { clearInterval(scanTimer); scanTimer = 0; }
   if (state.scanning) {
+    // the scanner's hops are silent, so nothing else ends Audio's start-up pick
+    audioPick = false;
     if (state.squelch === 0) setSquelch(12);
     scanIdx = Math.max(0, bookmarks.findIndex(b => b.hz === state.freq));
     scanHopAt = performance.now();
     scanTimer = window.setInterval(() => {
-      if (state.app !== 'audio') { setScanning(false); return; }
+      if (state.app !== 'audio' || bookmarks.length < 2) { setScanning(false); return; }
       const now = performance.now();
       if (state.sqOpen && now - scanHopAt > 250) return;          // busy channel: stay until it goes quiet
       if (now - scanHopAt < 250) return;                          // let the tuner and the floor tracker settle
       scanIdx = (scanIdx + 1) % bookmarks.length;
-      goBookmark(bookmarks[scanIdx]); scanHopAt = now; refreshBookmarks();
+      silentTune = true; try { goBookmark(bookmarks[scanIdx]); } finally { silentTune = false; }
+      scanHopAt = now; refreshBookmarks();
     }, 100);
   } else if (on) log('scan needs at least two bookmarks — ★ SAVE some first');
   const b = q('#scan'); if (b) b.classList.toggle('on', state.scanning);
@@ -1012,9 +1028,11 @@ function refreshSweepCard(progress: number, sweeps: number): void {
   setMeter(s.steps ? progress / s.steps : 0, `SLICE ${progress}/${s.steps} · PASS ${sweeps}`, null, [[0, sweepMhz(s.start)], [1, sweepMhz(s.end)]]);
   setLamp(state.connected ? 'SWEEPING' : 'NO RADIO', state.connected ? 'amber' : '', state.connected);
 }
+let listenHz: number | null = null;
 function listen(hz: number, mode: Mode): void {
-  state.radioFreq = Math.round(hz / 10_000) * 10_000; state.radioMode = mode;
+  listenHz = state.radioFreq = Math.round(hz); state.radioMode = mode;
   open('audio');
+  listenHz = null;
 }
 
 // ---- apps -----------------------------------------------------------------------------------------------------
@@ -1161,7 +1179,7 @@ function open(app: AppId | null): void {
   const dial = state.dial || state.radioFreq;
   // HAM keeps its own last frequency. It takes the shared dial only when you arrive FROM THE LAUNCHER, where a
   // tap is an explicit "go here"; coming from Audio it must not be dropped onto a broadcast station.
-  if (state.dial && app === 'ham' && prev === null) state.ham.freq = state.dial;
+  if (launchTapped && state.dial && app === 'ham' && prev === null) state.ham.freq = state.dial;
   state.app = app;
   ensureWorker();
   switch (app) {
@@ -1180,9 +1198,9 @@ function open(app: AppId | null): void {
     // pick if it has landed, the last one it found in this band if not, and failing both its own pick once the
     // first signals arrive. Never the band's midpoint, and never wherever ADS-B or AIS last left the radio.
     case 'audio': {
-      let f = prev === null ? state.freq : dial;
+      let f = listenHz ?? (prev === null ? state.freq : dial);
       audioPick = false;
-      if (prev === null && !launchTapped && !launchPicked) {
+      if (listenHz === null && prev === null && !launchTapped && !launchPicked) {
         const known = bandBest.get(state.launchBand);
         if (known) f = known; else { audioPick = true; pick.viewed = false; pickArm(); }
       }
@@ -1263,7 +1281,7 @@ function requestGeo(force = false): void {
   if (!('geolocation' in navigator)) return;
   if (!force && state.home && Date.now() - geoAt < GEO_FRESH_MS) return;
   // precise only: without high accuracy a desktop browser answers from the IP address, often a city 100 km or more away
-  navigator.geolocation.getCurrentPosition(p => { const acc = p.coords.accuracy; if (!(acc <= GEO_ROUGH_M)) { log(`location only approximate (about ${Math.round(acc / 1000)} km), not used: allow precise location for this site`); return; } geoAt = Date.now(); state.home = { lat: p.coords.latitude, lon: p.coords.longitude }; saveLastPos(state.home, acc); geo?.setHome(state.home); geo?.recenter(state.home.lat, state.home.lon); if (state.app === 'ais') refreshAis(); else if (state.app === 'aprs') refreshAprs(); else if (state.app === 'adsb') refreshAdsb(); else if (state.app === 'acars' || state.app === 'vdl2') refreshAcars(true); else if (state.app === 'hfdl') { hfdlReplan(true); refreshAcars(true); } else if (state.app === 'lora') { loraSendPlan(); tune(state.rate >= 10_000_000 ? LoraLocal.wideStart(state.rate) : LoraLocal.narrowStart()); render('lora'); } else if (state.app === 'cell') cellRegionFromFix(); if (state.app === 'fleet' || state.app === 'airband') void atlasEnsure(); worker?.postMessage({ type: 'geo', lat: p.coords.latitude, lon: p.coords.longitude }); log(`GPS reference ${p.coords.latitude.toFixed(3)},${p.coords.longitude.toFixed(3)} for single-frame CPR`); }, () => log('no GPS fix, ADS-B positions need even+odd frame pairs'), { enableHighAccuracy: true, maximumAge: force ? 0 : 60_000, timeout: 15_000 });
+  navigator.geolocation.getCurrentPosition(p => { const acc = p.coords.accuracy; if (!(acc <= GEO_ROUGH_M)) { log(`location only approximate (about ${Math.round(acc / 1000)} km), not used: allow precise location for this site`); return; } geoAt = Date.now(); state.home = { lat: p.coords.latitude, lon: p.coords.longitude }; saveLastPos(state.home, acc); geo?.setHome(state.home); geo?.recenter(state.home.lat, state.home.lon); if (state.app === 'ais') refreshAis(); else if (state.app === 'aprs') refreshAprs(); else if (state.app === 'adsb') refreshAdsb(); else if (state.app === 'acars' || state.app === 'vdl2') refreshAcars(true); else if (state.app === 'hfdl') { hfdlReplan(true); refreshAcars(true); } else if (state.app === 'lora') { loraSendPlan(); tune(state.rate >= 10_000_000 ? LoraLocal.wideStart(state.rate) : LoraLocal.narrowStart()); render('lora'); } else if (state.app === 'cell') cellRegionFromFix(); if (state.app === 'fleet' || state.app === 'airband') void atlasEnsure(); worker?.postMessage({ type: 'geo', lat: p.coords.latitude, lon: p.coords.longitude }); log(`location fix acquired, ±${Math.round(acc)} m${state.app === 'adsb' ? ', reference for single-frame CPR' : ''}`); }, e => log(`no location fix (${e.message || `error ${e.code}`})${state.app === 'adsb' ? ', ADS-B positions need even+odd frame pairs' : ''}`), { enableHighAccuracy: true, maximumAge: force ? 0 : 60_000, timeout: 15_000 });
 }
 
 
@@ -1387,7 +1405,7 @@ function prowlLand(t: ProwlTrack, now: number): void {
   const sig = lastSignals.find(s => prowlKey(s.hz) === prowlKey(t.hz));
   const mode: Mode = t.hz > 117e6 && t.hz < 138e6 ? 'AM' : 'NFM';
   if (state.mode !== mode) setMode(mode);
-  tune(t.hz);
+  silentTune = true; try { tune(t.hz); } finally { silentTune = false; }
   p.target = { hz: t.hz, bw: sig ? sig.bw : 12_500, cls: sig ? sig.cls : '', at: now, lastLive: now, lastSeen: now, judged: false, peak: t.best, band: p.band, id: '', emergency: false };
   p.score = 0; p.best = 0; p.parts = '';
   worker?.postMessage({ type: 'config', voice: true });
@@ -1458,7 +1476,6 @@ function prowlMove(now: number): void {
 function prowlStart(): void {
   const p = state.prowl;
   p.on = true;
-  try { localStorage.setItem('mayhem.prowl', '1'); } catch { /* ignore */ }
   if (state.squelch === 0) setSquelch(9);
   p.held = null;
   p.movedAt = performance.now();                          // work the span it is already on, do not jump away
@@ -1466,11 +1483,6 @@ function prowlStart(): void {
   refreshProwl();
 }
 function prowlStop(): void {
-  try { localStorage.setItem('mayhem.prowl', '0'); } catch { /* ignore */ }
-  prowlPause();
-}
-/** Stop hunting without deciding you are done with it, so the next visit still starts on its own. */
-function prowlPause(): void {
   const p = state.prowl;
   p.on = false;
   if (prowlTimer) { clearInterval(prowlTimer); prowlTimer = 0; }
@@ -1483,7 +1495,7 @@ function prowlPause(): void {
  * the receiver again until HUNT is pressed.
  */
 function prowlHoldAt(hz: number, mode: Mode = hz > 117e6 && hz < 138e6 ? 'AM' : 'NFM'): void {
-  prowlPause();
+  prowlStop();
   state.prowl.held = hz;
   setMode(mode); tune(hz);
   prowlNote(`holding ${mhz(hz)} · press HUNT to carry on looking`);
@@ -1516,20 +1528,43 @@ function renderProwl(view: HTMLElement): void {
   };
   $('prowl-clear').onclick = () => { state.prowl.log.length = 0; refreshProwl(); };
   $('prowl-sweep').onclick = () => { state.prowl.sweep = !state.prowl.sweep; state.prowl.movedAt = performance.now(); refreshProwl(); };
+  // Tapping a HEARD entry holds the receiver on it.
+  $('prowl-log').onclick = (ev) => {
+    const target = ev.target as HTMLElement, b = target.closest<HTMLElement>('[data-ph]'); if (!b) return;
+    const i = Number(b.dataset.ph);
+    if (target.closest('[data-phx]')) { state.prowl.log.splice(i, 1); refreshProwl(); return; }
+    const h = state.prowl.log[i];
+    if (h) prowlHoldAt(h.hz, h.mode);
+  };
   $('prowl-tiles').onclick = (e) => { const b = (e.target as HTMLElement).closest<HTMLElement>('[data-pt]'); if (b) { prowlHoldAt(Number(b.dataset.pt)); wakeAudio(); } };
+  $('prowl-tiles').onpointerdown = () => { prowlTilesPressed = true; addEventListener('pointerup', releaseProwlTiles); addEventListener('pointercancel', releaseProwlTiles); };
   setMeter(0, 'SPEECH —', PROWL_VOICE, [[0, '0'], [0.5, '0.5'], [1, '1.0 SPEECH']]);
   refreshProwl();
 }
 
+// Chrome drops a mouse click when its pressed element is moved, and syncRows moves every tile, so they hold still while pressed
+let prowlTilesPressed = false;
+function releaseProwlTiles(): void { prowlTilesPressed = false; }
 /** The strongest signals in view (the native app's tiles): a tap holds the receiver on one. */
 function refreshProwlTiles(): void {
-  const el = q('#prowl-tiles'); if (!el) return;
+  const el = q('#prowl-tiles'); if (!el || prowlTilesPressed) return;
   const t = state.prowl.target, at = t ? t.hz : state.prowl.held;
   const top = [...lastSignals].sort((a, b) => b.snr - a.snr).slice(0, 8);
-  el.innerHTML = top.length
-    ? top.map(s => `<button class="tl${at !== null && Math.abs(at - s.hz) < 5000 ? ' on' : ''}" data-pt="${Math.round(s.hz)}"><b>${(s.hz / 1e6).toFixed(3)}</b><small>${s.cls ? `${esc(s.cls)}${s.conf < 0.6 ? '?' : ''} · ` : ''}${Math.round(s.snr)} dB</small></button>`).join('')
-    : '<span class="info">nothing in view</span>';
+  const dup = new Map<number, number>();
+  const keyed = top.map(s => { const k = prowlKey(s.hz), n = dup.get(k) ?? 0; dup.set(k, n + 1); return { s, key: `${k}.${n}` }; });
+  syncRows<{ s: SeenSignal; key: string }, HTMLButtonElement>(el, keyed, x => x.key, 'ptk', key => {
+    const b = document.createElement('button');
+    b.dataset.ptk = key; b.append(document.createElement('b'), document.createElement('small'));
+    return b;
+  }, (b, { s }) => {
+    b.className = `tl${at !== null && Math.abs(at - s.hz) < 5000 ? ' on' : ''}`;
+    b.dataset.pt = String(Math.round(s.hz));
+    const [f, sub] = b.children, fText = (s.hz / 1e6).toFixed(3), subText = `${s.cls ? `${s.cls}${s.conf < 0.6 ? '?' : ''} · ` : ''}${Math.round(s.snr)} dB`;
+    if (f.textContent !== fText) f.textContent = fText;
+    if (sub.textContent !== subText) sub.textContent = subText;
+  }, '<span class="info">nothing in view</span>');
 }
+const prowlLogShown = new WeakMap<Element, string>();
 function refreshProwl(): void {
   const p = state.prowl;
   if (state.app === 'prowl') {
@@ -1557,16 +1592,10 @@ function refreshProwl(): void {
   const note = q('#prowl-note'); if (note) note.textContent = p.note;
   const el = q('#prowl-log');
   if (!el) return;
-  el.innerHTML = p.log.length
+  const html = p.log.length
     ? p.log.map((h, i) => `<button class="chip bm${h.kept ? ' on' : ''}${h.kept ? '' : ' faded'}" data-ph="${i}" title="tap to hold here &middot; ${esc(h.kept ? 'speech' : h.why || 'not speech')} &middot; speech score ${h.score.toFixed(2)}${h.id ? ` &middot; ${esc(h.id)}` : ''}">${esc(mhz(h.hz))} &middot; ${h.secs.toFixed(0)}s &middot; ${h.score.toFixed(2)}${h.id ? ` &middot; ${h.emergency ? 'EMERGENCY ' : ''}${esc(h.id.replace(/^(MDC-1200|FLEETSYNC I+) /, ''))}` : ''}<i data-phx="${i}">✕</i></button>`).join('')
     : emptyState('prowl');
-  // Tapping one holds the receiver on it.
-  qa<HTMLButtonElement>('[data-ph]', el).forEach(b => b.onclick = (ev) => {
-    const i = Number(b.dataset.ph);
-    if ((ev.target as HTMLElement).dataset.phx !== undefined) { p.log.splice(i, 1); refreshProwl(); return; }
-    const h = p.log[i];
-    if (h) prowlHoldAt(h.hz, h.mode);
-  });
+  if (prowlLogShown.get(el) !== html) { prowlLogShown.set(el, html); el.innerHTML = html; }
 }
 
 
@@ -1614,9 +1643,13 @@ function renderOrbcomm(view: HTMLElement): void {
  * so propagating the published orbits and seeing which one is in that spot names it — and, usefully, says how far
  * apart the two answers are, which is an independent check that the decode is right.
  */
-async function orbLoadOrbits(): Promise<void> {
+let orbLoading: Promise<void> | null = null;
+function orbLoadOrbits(): Promise<void> {
+  if (state.orb.orbits.length) return Promise.resolve();
+  return orbLoading ??= orbFetchOrbits().finally(() => { orbLoading = null; });
+}
+async function orbFetchOrbits(): Promise<void> {
   const o = state.orb;
-  if (o.orbits.length) return;
   try {
     const tles = await fetchGroup('orbcomm');
     for (const tle of tles) { try { o.orbits.push({ name: tle.name, sgp: new Sgp4(tle) }); } catch { /* a bad element set is not fatal */ } }
@@ -1720,7 +1753,7 @@ function renderPacketSats(view: HTMLElement): void {
   view.innerHTML = `
     <section class="visual">${readoutHtml()}<div id="scope" class="panel short"></div></section>
     <section class="controls">${satStrip()}
-      <div class="caption">ABOVE THE HORIZON NOW &middot; tap to listen</div>
+      <div class="caption" id="psat-cap">ABOVE THE HORIZON NOW &middot; tap to listen</div>
       <div id="psat-list" class="panel list short"></div>
       <div id="psat-note" class="health"></div>
       <div id="psat-pic" hidden><div class="caption">PICTURE &middot; built up as the pass goes on</div>
@@ -1739,12 +1772,18 @@ function renderPacketSats(view: HTMLElement): void {
   refreshPacketSats();
 }
 
+let packetOrbits: Promise<void> | null = null;
 async function packetLoad(): Promise<void> {
   const p = state.psat;
-  if (p.sats.length) { packetRank(); return; }
-  for (const [norad, hz, baud, name] of PACKET_SATS) p.sats.push({ norad, hz, baud, what: '', name, el: -90, sgp: null, framing: 'g3ruh' });
-  for (const [norad, hz, name] of GEOSCAN_SATS) p.sats.push({ norad, hz, baud: 9600, what: 'pictures', name, el: -90, sgp: null, framing: 'geoscan' });
-  refreshPacketSats();
+  if (!p.sats.length) {
+    for (const [norad, hz, baud, name] of PACKET_SATS) p.sats.push({ norad, hz, baud, what: '', name, el: -90, sgp: null, framing: 'g3ruh' });
+    for (const [norad, hz, name] of GEOSCAN_SATS) p.sats.push({ norad, hz, baud: 9600, what: 'pictures', name, el: -90, sgp: null, framing: 'geoscan' });
+    refreshPacketSats();
+  } else if (p.sats.some(s => s.sgp)) { packetRank(); return; }
+  await (packetOrbits ??= packetFetchOrbits().finally(() => { packetOrbits = null; }));
+}
+async function packetFetchOrbits(): Promise<void> {
+  const p = state.psat;
   // Orbits are what make the list useful: without them everything reads the same and you cannot tell what is up.
   try {
     const groups = await Promise.all([fetchGroup('amateur'), fetchGroup('cubesat')]);
@@ -1754,6 +1793,7 @@ async function packetLoad(): Promise<void> {
       const tle = byNorad.get(s.norad);
       if (tle) { try { s.sgp = new Sgp4(tle); } catch { s.sgp = null; } }
     }
+    p.note = '';
     log(`packet satellites: ${p.sats.length} transmitters, ${p.sats.filter(s => s.sgp).length} with orbits`);
   } catch { p.note = 'no orbits — the list still tunes, but cannot be sorted by what is overhead'; }
   packetRank();
@@ -1789,6 +1829,7 @@ function refreshPacketSats(): void {
   if (el) {
     const up = p.sats.filter(s => s.el > -1);
     const show = (up.length ? up : p.sats).slice(0, 60);
+    const cap = q('#psat-cap'); if (cap) cap.textContent = `${up.length ? 'ABOVE THE HORIZON NOW' : 'ALL TRANSMITTERS'} · tap to listen`;
     el.innerHTML = show.length
       ? show.map((s, i) => `<div class="li tap ${i % 2 ? 'alt' : ''}${s.norad === p.sel ? ' sel' : ''}" data-psat="${s.norad}">${
           esc(s.name)} · ${(s.hz / 1e6).toFixed(4)} · ${s.baud}bd${s.framing === 'geoscan' ? ' · 📷' : ''} · ${s.el > -1 ? `el ${s.el.toFixed(0)}°` : s.sgp ? 'below the horizon' : 'no orbit'}</div>`).join('')
@@ -2564,9 +2605,9 @@ function refreshChannel(): void { if (state.app === 'ham') { refreshHamChannel()
 
 // ---- HAM ---------------------------------------------------------------------------------------------------------
 const HAM_RATE = 1_920_000, HAM_GUARD = 120_000, HAM_LO_OFFSET = 250_000;
-/** Span ladders for zooming out past 1×: HAM rates keep the 48 k audio chain exact, receiver rates are round. 20 Msps is all a HackRF can see. */
+/** The span ladder for zooming out past 1×, for HAM and Audio: these rates keep the 48 k audio chain exact. 20 Msps is all a HackRF can see. */
 const HAM_RATES = [1_920_000, 3_840_000, 7_680_000, 15_360_000, 19_200_000];
-const RX_RATES = [1_920_000, 3_840_000, 7_680_000, 15_360_000, 19_200_000];
+const RX_RATES = HAM_RATES;
 let hamRateIdx = 0;
 /** Phones stop at 3.84 Msps (the JS front end and the USB link would not keep up); desktops may go all the way. */
 const maxRateIdx = () => /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? 1 : HAM_RATES.length - 1;
@@ -2582,13 +2623,13 @@ function spanStep(dir: -1 | 1, dry = false): boolean {
     return true;
   }
   if (state.app === 'audio') {
-    // the rung at or above the span now (an RTL-SDR's 2.4 Msps sits between two)
-    const at = RX_RATES.findIndex(r => r >= state.rate), cur = at < 0 ? RX_RATES.length - 1 : at;
-    const i = Math.min(maxRateIdx(), Math.max(0, cur - dir));
-    if (i === cur && RX_RATES[i] === state.rate) return false;
+    // the rungs this radio can run (an RTL-SDR clamps the wide ones to 3.2 Msps); its 2.4 Msps sits between two
+    const rungs = [...new Set(RX_RATES.slice(0, maxRateIdx() + 1).map(r => radio ? nearestRate(radio.limits, r) : r))].sort((a, b) => a - b);
+    const next = dir < 0 ? rungs.find(r => r > state.rate) : rungs.filter(r => r < state.rate).pop();
+    if (next === undefined) return false;
     if (dry) return true;
     spanByHand = true;
-    setRate(RX_RATES[i]); scope?.clear(); refreshChannel();
+    setRate(next); scope?.clear(); refreshChannel();
     return true;
   }
   return false;
