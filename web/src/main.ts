@@ -1,6 +1,6 @@
 /** Mayhem Mobile — web. Launcher, screens, WebUSB radio, DSP worker, audio, skins. */
 import { openKeypad, FREQ_UNITS, freqAuto } from './keypad.js';
-import { BB_FILTER_BW, HackRf, HACKRF_FILTERS, isHackRf, isMayhemSerial, MAYHEM_SERIAL_FILTER } from './hackrf.js';
+import { bbFor, HackRf, HACKRF_FILTERS, isHackRf, isMayhemSerial, MAYHEM_SERIAL_FILTER } from './hackrf.js';
 import { RTL_MAX_GAIN_DB, RTLSDR_FILTERS, RTLSDR_READY, RtlSdr, isRtlSdr } from './rtlsdr.js';
 import { appHidden, txAppsHidden } from './app-visibility.js';
 import { APP_NEEDS, RATE_CHOICES, blockedBecause, canSample, canTune, cleanWidest, nearestRate, whyNot, type Radio } from './radio.js';
@@ -11369,18 +11369,22 @@ const UAT_GAIRMET: Record<number, [string, string]> = { 1: ['TURBULENCE', '#f39a
 const UAT_ICE_WORD = ['none', 'trace', 'light', 'moderate', 'severe', 'heavy', '', 'no data'];
 type UatShape = Overlay & { key: string; at: number };
 type UatPlane = UatTarget & { at: number; first: number; frames: number; track: [number, number][] };
+type UatRadar = RadarBlock & { at: number };
+type UatHazard = HazardBlock & { at: number };
+// FIS-B resends regional radar every 2.5 min, lightning every 5, CONUS radar and hazard grids every 15: ~3 missed rounds age a block out
+const UAT_REGIONAL_MAX_MS = 8 * 60_000, UAT_NATIONAL_MAX_MS = 45 * 60_000, UAT_LIGHTNING_MAX_MS = 15 * 60_000, UAT_HAZARD_MAX_MS = 45 * 60_000;
 interface UatText { kind: string; station: string; text: string; at: number }
 const uatData = {
   towers: new Map<string, { lat: number; lon: number; at: number; frames: number }>(),
-  regional: new Map<number, RadarBlock>(), national: new Map<number, RadarBlock>(),
-  /** Every regional block the tower has reported, clear ones too: the national radar is drawn only outside them. */
-  regionalSeen: new Set<number>(),
+  regional: new Map<number, UatRadar>(), national: new Map<number, UatRadar>(),
+  /** Every regional block the tower has reported, clear ones too, and when: the national radar is drawn only outside them. */
+  regionalSeen: new Map<number, number>(),
   radarTime: '', radarAt: 0,
   metars: new Map<string, { m: Metar; at: number }>(),
   texts: new Map<string, UatText>(),
   products: new Map<number, number>(),
   /** Icing, turbulence, cloud tops and lightning blocks by product, keyed level:block, and each product's time. */
-  hazards: new Map<number, Map<string, HazardBlock>>(), hazardTime: new Map<number, string>(),
+  hazards: new Map<number, Map<string, UatHazard>>(), hazardTime: new Map<number, string>(), hazardAt: new Map<number, number>(),
   /** G-AIRMETs and other drawn hazards. */
   shapes: new Map<string, UatShape>(),
   planes: new Map<string, UatPlane>(),
@@ -11422,14 +11426,14 @@ function uatOnUp(msg: Uint8Array): void {
     uatData.products.set(p.id, (uatData.products.get(p.id) ?? 0) + 1);
     if (p.id === 63 || p.id === 64) {
       const map = p.id === 63 ? uatData.regional : uatData.national;
-      for (const b of radarBlocks(p)) { if (p.id === 63 && b.scale === 0) uatData.regionalSeen.add(b.block); if (b.bins) map.set(b.block, b); else map.delete(b.block); }
+      for (const b of radarBlocks(p)) { if (p.id === 63 && b.scale === 0) uatData.regionalSeen.set(b.block, now); if (b.bins) map.set(b.block, { ...b, at: now }); else map.delete(b.block); }
       uatData.radarTime = `${String(p.hh).padStart(2, '0')}:${String(p.mm).padStart(2, '0')}Z`; uatData.radarAt = now; uatUi.radarDirty = true;
       continue;
     }
     if (p.id === 70 || p.id === 71 || p.id === 84 || p.id === 90 || p.id === 91 || p.id === 103) {
-      const map = uatData.hazards.get(p.id) ?? new Map<string, HazardBlock>(); uatData.hazards.set(p.id, map);
-      for (const b of hazardBlocks(p)) { const k = `${b.level}:${b.block}`; if (b.bins) map.set(k, b); else map.delete(k); }
-      uatData.hazardTime.set(p.id, `${String(p.hh).padStart(2, '0')}:${String(p.mm).padStart(2, '0')}Z`); uatUi.radarDirty = true;
+      const map = uatData.hazards.get(p.id) ?? new Map<string, UatHazard>(); uatData.hazards.set(p.id, map);
+      for (const b of hazardBlocks(p)) { const k = `${b.level}:${b.block}`; if (b.bins) map.set(k, { ...b, at: now }); else map.delete(k); }
+      uatData.hazardTime.set(p.id, `${String(p.hh).padStart(2, '0')}:${String(p.mm).padStart(2, '0')}Z`); uatData.hazardAt.set(p.id, now); uatUi.radarDirty = true;
       continue;
     }
     if ((p.id === 14 || p.id === 8 || (p.id >= 11 && p.id <= 17)) && p.payload[0] >> 4 === 8) {
@@ -11528,7 +11532,7 @@ function uatDetail(now: number): string {
     const tafs = [...uatData.texts.values()].filter(t => t.kind === 'TAF' && t.text.includes(id));
     const notes = [...uatData.texts.values()].filter(t => t.kind.startsWith('NOTAM') && t.station === id.slice(1)).slice(0, 6);
     return `<div class="mt-dh"><b>${esc(id)}</b><span>${esc(ap?.[2] ?? '')}${m.category ? ` · ${m.category}` : ''}</span>${close}</div>`
-      + `<div class="mt-fields">${row('Observed', m.hh !== undefined ? `${String(m.hh).padStart(2, '0')}:${String(m.mm).padStart(2, '0')} UTC · ${uatAge(e.at, now)}` : uatAge(e.at, now))}${row('Wind', m.windKt === 0 ? 'calm' : m.windKt !== undefined ? `${m.windDir ?? 'variable'}° at ${m.windKt} kt${m.gustKt ? `, gusts ${m.gustKt}` : ''}` : undefined)}`
+      + `<div class="mt-fields">${row('Observed', m.hh !== undefined ? `${String(m.hh).padStart(2, '0')}:${String(m.mm).padStart(2, '0')} UTC · ${uatAge(e.at, now)}` : uatAge(e.at, now))}${row('Wind', m.windKt === 0 ? 'calm' : m.windKt !== undefined ? `${m.windDir !== undefined ? `${m.windDir}°` : 'variable'} at ${m.windKt} kt${m.gustKt ? `, gusts ${m.gustKt}` : ''}` : undefined)}`
       + `${row('Visibility', m.visSm !== undefined ? `${m.visSm} statute miles` : undefined)}${row('Sky', m.sky.join(', ') || undefined)}${row('Weather', m.wx.join(' ') || undefined)}`
       + `${row('Temperature', m.tempC !== undefined ? U.fmtTemp(m.tempC, 0) : undefined)}${row('Dew point', m.dewC !== undefined ? U.fmtTemp(m.dewC, 0) : undefined)}${row('Altimeter', m.altimInHg !== undefined ? `${m.altimInHg.toFixed(2)} inHg` : undefined)}</div>`
       + `<div class="ua-text">${esc(m.raw)}</div>` + tafs.map(t => `<div class="ua-text"><b>TAF</b> ${esc(t.text)}</div>`).join('') + notes.map(t => `<div class="ua-text"><b>${esc(t.kind)}</b> ${esc(t.text)}</div>`).join('');
@@ -11741,6 +11745,20 @@ function uatSuaCard(t: UatText, now: number): string {
   return `<div class="mt-card ua-tx"><div class="mt-h"><span class="mt-id ua-kind">SUA</span><span class="mt-k"><b>${esc(s.name || 'special use airspace')}</b><small>${uatAge(t.at, now)}</small></span></div>`
     + `<div class="lr-name">${esc([ft(s.bottomFt), ft(s.topFt)].filter(Boolean).join(' to '))}</div><div class="lr-last">${esc([s.from, s.to].filter(Boolean).join(' – '))}</div></div>`;
 }
+function uatPruneWeather(now: number): void {
+  const d = uatData; let gone = false;
+  const prune = <K>(m: Map<K, { at: number }>, maxMs: number) => { let n = 0; for (const [k, b] of m) if (now - b.at > maxMs) { m.delete(k); n++; } if (n) gone = true; return n; };
+  prune(d.regional, UAT_REGIONAL_MAX_MS); prune(d.national, UAT_NATIONAL_MAX_MS);
+  for (const [k, at] of d.regionalSeen) if (now - at > UAT_REGIONAL_MAX_MS) { d.regionalSeen.delete(k); gone = true; }
+  // a product the tower last sent all clear holds an empty map, so the product itself ages out by its last receive time
+  for (const [id, m] of d.hazards) {
+    const maxMs = id === 103 ? UAT_LIGHTNING_MAX_MS : UAT_HAZARD_MAX_MS;
+    prune(m, maxMs);
+    if (now - (d.hazardAt.get(id) ?? 0) > maxMs) { d.hazards.delete(id); d.hazardTime.delete(id); d.hazardAt.delete(id); gone = true; }
+  }
+  if (d.radarTime && now - d.radarAt > UAT_NATIONAL_MAX_MS) { d.radarTime = ''; d.radarAt = 0; }
+  if (gone) uatUi.radarDirty = true;
+}
 function refreshUat(force = false): void {
   if (state.app !== 'uat') return;
   const now = Date.now();
@@ -11749,6 +11767,7 @@ function refreshUat(force = false): void {
   const d = uatData;
   // aircraft not heard for two minutes leave the map and the list
   for (const [k, p] of d.planes) if (now - p.at > 120_000) d.planes.delete(k);
+  uatPruneWeather(now);
   const sum = q('#ua-sum');
   if (sum) {
     const mins = d.firstAt ? Math.max(1, (now - d.firstAt) / 60000) : 1;
@@ -11955,7 +11974,7 @@ function cartSound(brand: 'gatekeeper' | 'rocateq', action: string): void {
     const a = cartAudioEl = new Audio(CART_SOUNDS[brand][action]);
     a.volume = 1;
     void a.play().catch(e => log(`cart audio: ${(e as Error).message}`));
-    setStatus(`cart · ${brand} ${action} · through the speaker`, false);
+    setStatus(`cart · ${brand} ${action} · through the speaker`, state.connected);
   } catch (e) { log(`cart audio: ${(e as Error).message}`); }
 }
 
@@ -11963,7 +11982,7 @@ function renderTroll(view: HTMLElement): void {
   tx.onStatus = txStatus;
   if (!tx.enabled) {
     view.innerHTML = `<div class="notice tx-off"><b>Transmit is switched off in Settings.</b> Most Troll tricks transmit, so turn it back on there — the shopping-cart one is phone audio and works regardless.<div class="row" style="margin-top:10px"><button id="tx-settings" class="chip">OPEN SETTINGS</button><button id="tr-cart-only" class="chip">CART · UNLOCK</button></div></div>`;
-    $('tx-settings').onclick = () => open('settings');
+    $('tx-settings').onclick = openTxSettings;
     $('tr-cart-only').onclick = () => cartSound('gatekeeper', 'unlock');
     return;
   }
@@ -12112,13 +12131,33 @@ async function replayCapture(name: string): Promise<void> {
     tx.replay(name, iq, hz, rate);
   } catch (e) { txStatus(`${name}: ${(e as Error).message}`); }
 }
+function openTxSettings(): void {
+  open('settings');
+  const sec = q<HTMLElement>('#sec-tx'); if (!sec) return;
+  if (sec.classList.contains('fold')) q<HTMLElement>('.sset-h', sec)?.click();
+  sec.scrollIntoView({ block: 'start' });
+}
+function txField(id: string, name: string, max: number, hex = false, min = 0): number | null {
+  const v = ($(id) as HTMLInputElement).value.trim();
+  const n = (hex ? /^[0-9a-f]{1,8}$/i : /^\d{1,10}$/).test(v) ? parseInt(v, hex ? 16 : 10) : NaN;
+  if (n >= min && n <= max) return n;
+  const fmt = (x: number) => (hex ? x.toString(16).toUpperCase() : String(x));
+  txStatus(`${name}: ${hex ? 'hex' : 'a whole number'} from ${fmt(min)} to ${fmt(max)}`);
+  return null;
+}
+function txHex(id: string, name: string, digits: number): string | null {
+  const v = ($(id) as HTMLInputElement).value.trim();
+  if (new RegExp(`^[0-9a-f]{1,${digits}}$`, 'i').test(v)) return v;
+  txStatus(`${name}: 1 to ${digits} hex digits`);
+  return null;
+}
 /** TX gain as one bar, IF 0–47 dB, with the +14 dB amp beside it. */
 const txGainHtml = () => `<div class="ctlrow"><span class="rl">GAIN</span>${segHtml([0, 10, 20, 30, 47].map(g => `<button data-txg="${g}">${g}</button>`))}<button id="tx-amp" class="tog" title="the amp adds +14 dB">AMP</button></div>`;
 function renderTx(view: HTMLElement): void {
   tx.onStatus = txStatus;
   if (!tx.enabled) {
     view.innerHTML = `<div class="notice tx-off"><b>Transmit is switched off in Settings.</b> Turn it back on there when you want to use it.<div class="row" style="margin-top:10px"><button id="tx-settings" class="chip">OPEN SETTINGS</button></div></div>`;
-    $('tx-settings').onclick = () => open('settings');
+    $('tx-settings').onclick = openTxSettings;
     return;
   }
   if (tx.needsPrompt) showTxSafetyPrompt();
@@ -12156,7 +12195,7 @@ function renderTx(view: HTMLElement): void {
       let baud = 1200, numeric = false;
       $('p-baud').onclick = () => { baud = baud === 1200 ? 2400 : baud === 2400 ? 512 : 1200; $('p-baud').textContent = `${baud} bd`; };
       const nb = $('p-num'); nb.onclick = () => { numeric = !numeric; nb.classList.toggle('on', numeric); nb.textContent = numeric ? 'numeric' : 'alpha'; };
-      $('p-send').onclick = () => tx.pocsagTx(parseInt(($('p-addr') as HTMLInputElement).value || '0', 10), 3, ($('p-msg') as HTMLInputElement).value, numeric ? 1 : 0, baud, state.freq);
+      $('p-send').onclick = () => { const addr = txField('p-addr', 'POCSAG address', 0x1FFFFF); if (addr !== null) tx.pocsagTx(addr, 3, ($('p-msg') as HTMLInputElement).value, numeric ? 1 : 0, baud, state.freq); };
     } else if (tab === 3) {
       body.innerHTML = `<input id="r-text" class="txin" value="RYRYRY DE ${escapeAttr(state.ham.station.call || 'MAYHEM')}" maxlength="120"><div class="row" style="margin-top:6px"><button class="chip" id="r-shift">170 Hz</button><button class="chip primary" id="r-send" style="flex:1.4">▶ SEND 45 bd</button></div><div class="caption">ITA2 Baudot 45.45 baud — decodes in fldigi etc.</div>`;
       let shift = 170;
@@ -12181,7 +12220,10 @@ function renderTx(view: HTMLElement): void {
       $('tx-ooksend').onclick = () => tx.ookPrinceton(state.freq, parseInt(($('tx-hex') as HTMLInputElement).value || '0', 16) >>> 0, bits, te, 8);
     } else if (tab === 7) {
       body.innerHTML = `<div class="row"><input id="m-op" class="txin" value="01" maxlength="2" style="flex:1"><input id="m-arg" class="txin" value="00" maxlength="2" style="flex:1"><input id="m-unit" class="txin" value="1234" maxlength="4" style="flex:2"></div><div class="caption">MDC-1200 Motorola PTT-ID · op / arg (hex) / 16-bit unit ID (hex) · 1200 bd AFSK</div><button class="chip primary" id="m-send" style="margin-top:6px;width:100%">▶ PTT-ID</button>`;
-      $('m-send').onclick = () => tx.mdc1200(parseInt(($('m-op') as HTMLInputElement).value || '0', 16), parseInt(($('m-arg') as HTMLInputElement).value || '0', 16), parseInt(($('m-unit') as HTMLInputElement).value || '0', 16), state.freq);
+      $('m-send').onclick = () => {
+        const op = txField('m-op', 'MDC op', 0xFF, true), arg = op === null ? null : txField('m-arg', 'MDC arg', 0xFF, true), unit = arg === null ? null : txField('m-unit', 'MDC unit ID', 0xFFFF, true);
+        if (op !== null && arg !== null && unit !== null) tx.mdc1200(op, arg, unit, state.freq);
+      };
     } else if (tab === 8) {
       body.innerHTML = `<div class="row"><input id="q-a" class="txin" value="1122.5" style="flex:1"><input id="q-b" class="txin" value="1465.5" style="flex:1"></div><div class="caption">Motorola Quick-Call II two-tone paging · tone A 1 s + tone B 3 s + 26 s carrier tail</div><button class="chip primary" id="q-send" style="margin-top:6px;width:100%">▶ PAGE QC-II</button>`;
       $('q-send').onclick = () => tx.quickCall2(parseFloat(($('q-a') as HTMLInputElement).value || '0'), parseFloat(($('q-b') as HTMLInputElement).value || '0'), state.freq);
@@ -12196,10 +12238,20 @@ function renderTx(view: HTMLElement): void {
       let reps = 3;
       $('k-repm').onclick = () => { reps = Math.max(1, reps - 1); $('k-rep').textContent = `×${reps}`; };
       $('k-repp').onclick = () => { reps = Math.min(8, reps + 1); $('k-rep').textContent = `×${reps}`; };
-      $('k-send').onclick = () => tx.keeloqTx(BigInt('0x' + (($('k-key') as HTMLInputElement).value || '0')), parseInt(($('k-serial') as HTMLInputElement).value || '0', 16), parseInt(($('k-btn') as HTMLInputElement).value || '0', 10), parseInt(($('k-cnt') as HTMLInputElement).value || '0', 10), state.freq, reps);
+      $('k-send').onclick = () => {
+        const key = txHex('k-key', 'KeeLoq key', 16), serial = key === null ? null : txField('k-serial', 'KeeLoq serial', 0xFFFFFFF, true);
+        const btn = serial === null ? null : txField('k-btn', 'KeeLoq button', 15), cnt = btn === null ? null : txField('k-cnt', 'KeeLoq counter', 0xFFFFFFF);
+        if (key !== null && serial !== null && btn !== null && cnt !== null) tx.keeloqTx(BigInt('0x' + key), serial, btn, cnt, state.freq, reps);
+      };
     } else if (tab === 11) {
       body.innerHTML = `<div class="row"><input id="n-chip" class="txin" value="100" style="flex:1"><input id="n-sec" class="txin" value="3" style="flex:1"></div><div class="caption">Pseudo-random OOK · chipUs µs per chip, [seconds] total · authorized RF-lab work on your own gear</div><button class="chip primary" id="n-send" style="margin-top:6px;width:100%">▶ NOISE</button>`;
-      $('n-send').onclick = () => tx.ookNoise(parseInt(($('n-chip') as HTMLInputElement).value || '0', 10), parseInt(($('n-sec') as HTMLInputElement).value || '0', 10), state.freq);
+      $('n-send').onclick = () => {
+        const chip = txField('n-chip', 'Noise chip µs', 1_000_000, false, 1), sec = chip === null ? null : txField('n-sec', 'Noise seconds', 60, false, 1);
+        if (chip === null || sec === null) return;
+        // ookNoise holds one array entry per chip: past 1M chips (seconds × 1e6 / chip µs) the tab runs out of memory
+        if (sec * 1e6 / chip > 1e6) { txStatus(`Noise chip µs: at least ${sec} for ${sec} seconds`); return; }
+        tx.ookNoise(chip, sec, state.freq);
+      };
     } else if (tab === 12) {
       body.innerHTML = `<div class="row"><input id="b-bits" class="txin" value="24" style="flex:1"><input id="b-from" class="txin" value="0" style="flex:1"><input id="b-to" class="txin" value="255" style="flex:1"></div><input id="b-te" class="txin" value="350" style="margin-top:6px"><div class="caption">Princeton PT2262 brute-force · bits (12/24/32), start-end (decimal), te µs · a gate you own on ISM</div><button class="chip primary" id="b-send" style="margin-top:6px;width:100%">▶ BRUTE</button>`;
       $('b-send').onclick = () => tx.ookBrute(parseInt(($('b-bits') as HTMLInputElement).value || '24', 10), parseInt(($('b-from') as HTMLInputElement).value || '0', 10), parseInt(($('b-to') as HTMLInputElement).value || '0', 10), parseInt(($('b-te') as HTMLInputElement).value || '350', 10), state.freq);
@@ -12213,9 +12265,8 @@ function renderTx(view: HTMLElement): void {
       }
       $('h-send').onclick = () => {
         const lo = Number($('h-lo').dataset.hz), hi = Number($('h-hi').dataset.hz);
-        const n = parseInt(($('h-count') as HTMLInputElement).value || '16', 10);
-        const d = parseInt(($('h-dwell') as HTMLInputElement).value || '20', 10);
-        tx.frequencyHopper(Apps.hopList(lo, hi, n), d);
+        const n = txField('h-count', 'Hop count', 1000, false, 1), d = n === null ? null : txField('h-dwell', 'Hop dwell ms', 60_000, false, 1);
+        if (n !== null && d !== null) tx.frequencyHopper(Apps.hopList(lo, hi, n), d);
       };
     } else if (tab === TX_REPLAY) {
       // the Capture app's recordings, each sent back on the frequency and at the rate it was recorded
@@ -12227,8 +12278,9 @@ function renderTx(view: HTMLElement): void {
     } else {
       body.innerHTML = `<input id="a-icao" class="txin" value="A19E43" maxlength="6"><input id="a-me" class="txin" value="58C382C82F4D4A" maxlength="14" style="margin-top:6px"><div class="caption">Mode-S DF17 Extended Squitter · ICAO 24-bit hex + ME 56-bit hex · dummy load only, real airspace is illegal</div><button class="chip primary" id="a-send" style="margin-top:6px;width:100%">▶ SQUITTER</button>`;
       $('a-send').onclick = () => {
-        const icao = parseInt(($('a-icao') as HTMLInputElement).value || '0', 16);
-        const meStr = (($('a-me') as HTMLInputElement).value || '').padStart(14, '0');
+        const icao = txField('a-icao', 'ICAO address', 0xFFFFFF, true), me = icao === null ? null : txHex('a-me', 'ADS-B ME', 14);
+        if (icao === null || me === null) return;
+        const meStr = me.padStart(14, '0');
         const meHi = parseInt(meStr.slice(0, 6), 16);
         const meLo = parseInt(meStr.slice(6, 14), 16);
         tx.adsb(icao, meLo, meHi);
@@ -12464,7 +12516,7 @@ function renderSettings(view: HTMLElement): void {
   qa<HTMLButtonElement>('[data-wfpal]', view).forEach(b => b.onclick = () => { setWfPalette(b.dataset.wfpal as WfPalette); refreshSettings(); });
   qa<HTMLButtonElement>('[data-setopens]', view).forEach(b => b.onclick = () => { barPrefs.opensLast = b.dataset.setopens === 'last'; saveBarPrefs(); refreshSettings(); });
   const bl = q<HTMLElement>('#barlist', view); if (bl) bindBarList(bl);
-  qa<HTMLButtonElement>('[data-howopen]', view).forEach(b => b.onclick = () => { const id = b.dataset.howopen as AppId; if (hiddenApp(id)) { setStatus(appName(id) + ': transmitting needs a HackRF', false); return; } closeSettings(); openPicked(id); });
+  qa<HTMLButtonElement>('[data-howopen]', view).forEach(b => b.onclick = () => { const id = b.dataset.howopen as AppId; if (hiddenApp(id)) { setStatus(appName(id) + ': transmitting needs a HackRF', state.connected); return; } closeSettings(); openPicked(id); });
   qa<HTMLButtonElement>('[data-devalert]', view).forEach(b => b.onclick = () => { const c = b.dataset.devalert as DevCat; devAlerts[c] = !devAlerts[c]; saveDevAlerts(); b.classList.toggle('on', devAlerts[c]); b.setAttribute('aria-pressed', String(devAlerts[c])); });
   qa<HTMLButtonElement>('[data-notalert]', view).forEach(b => b.onclick = () => { const c = b.dataset.notalert as NotableCat; notableAlerts[c] = !notableAlerts[c]; saveNotableAlerts(); b.classList.toggle('on', notableAlerts[c]); b.setAttribute('aria-pressed', String(notableAlerts[c])); });
   const tg = q('#tx-toggle'); if (tg) tg.onclick = () => { tx.setEnabled(!tx.enabled); refreshSettings(); };
@@ -12556,7 +12608,9 @@ function bindSettings(view: HTMLElement): void {
  *  pixels/sec, and when it crosses one copy's height it wraps back — so there's no visible seam or pause. Pointer
  *  drag on the panel takes over: the roll follows the finger, and the auto-scroll resumes on release, keeping any
  *  fling momentum you gave it. */
+let creditsSeen: IntersectionObserver | null = null;
 function attachCreditsScroller(panel: HTMLElement | null, roll: HTMLElement | null): void {
+  creditsSeen?.disconnect(); creditsSeen = null;
   if (!panel || !roll) return;
   const AUTO_PX_PER_SEC = 22;
   let offset = 0;
@@ -12576,9 +12630,15 @@ function attachCreditsScroller(panel: HTMLElement | null, roll: HTMLElement | nu
     const h = halfHeight();
     if (h > 0) { while (offset >= h) offset -= h; while (offset < 0) offset += h; }
     paint();
-    raf = requestAnimationFrame(step);
+    raf = roll.isConnected ? requestAnimationFrame(step) : 0;
   };
-  raf = requestAnimationFrame(step);
+  // the roll moves only while it is on screen: a folded ABOUT or a closed Settings costs no frames
+  const seen = new IntersectionObserver(es => {
+    const on = roll.isConnected && es[es.length - 1].isIntersecting;
+    if (on && !raf) { lastT = performance.now(); raf = requestAnimationFrame(step); }
+    else if (!on && raf) { cancelAnimationFrame(raf); raf = 0; }
+  });
+  seen.observe(panel); creditsSeen = seen;
   panel.style.touchAction = 'none';
   panel.style.cursor = 'grab';
   const down = (e: PointerEvent) => {
@@ -12600,9 +12660,6 @@ function attachCreditsScroller(panel: HTMLElement | null, roll: HTMLElement | nu
   panel.addEventListener('pointermove', move);
   panel.addEventListener('pointerup', up);
   panel.addEventListener('pointercancel', up);
-  // Stop the loop when the settings view is torn down so it doesn't keep painting a detached node.
-  const stop = new MutationObserver(() => { if (!document.body.contains(roll)) { cancelAnimationFrame(raf); stop.disconnect(); } });
-  stop.observe(document.body, { childList: true, subtree: true });
 }
 
 function wireCommon(view: HTMLElement): void {
@@ -12654,7 +12711,7 @@ function refreshReadout(): void {
   refreshFav();
   const h = q('#health'); if (h && lastHealth) h.textContent = lastHealth;
   const ll = q('#launch-line'); if (ll) ll.textContent = lastHealth ? `${(state.freq / 1e6).toFixed(3)} MHz${state.mode === 'NONE' ? '' : ` ${state.mode}`} · ${lastHealth}` : 'no IQ yet, connect a HackRF or an RTL-SDR';
-  if (!meterOwned()) setMeter(lastLevel / 40, `SIGNAL +${Math.max(0, Math.round(lastLevel))} dB`);
+  if (!meterOwned()) setMeter(state.connected ? lastLevel / 40 : 0, state.connected ? `SIGNAL +${Math.max(0, Math.round(lastLevel))} dB` : 'SIGNAL —');
 }
 /** Apps that drive the card's meter themselves (Audio's channel over the noise, HAM's S-meter, sweeps' progress). */
 const meterOwned = () => (state.app === 'trains' && trainsBurst() !== null) || state.app === 'audio' || state.app === 'ham' || state.app === 'sat' || state.app === 'lookingglass' || state.app === 'search' || state.app === 'prowl' || state.app === 'transmit' || state.app === 'troll';
@@ -12706,7 +12763,7 @@ function clearApp(id: string): void {
     case 'ert': meters.snap = null; meters.sel = ''; break;
     case 'lora': loraUi.snap = null; loraUi.sel = ''; loraHistClear(); break;
     case 'sondes': sondeUi.snap = null; sondeUi.sel = ''; break;
-    case 'uat': uatData.towers.clear(); uatData.regional.clear(); uatData.national.clear(); uatData.metars.clear(); uatData.texts.clear(); uatData.planes.clear(); uatData.products.clear(); uatData.regionalSeen.clear(); uatData.hazards.clear(); uatData.hazardTime.clear(); uatData.shapes.clear(); uatData.up = uatData.down = 0; uatData.firstAt = 0; uatData.radarTime = ''; uatUi.sel = ''; uatUi.radarDirty = true; break;
+    case 'uat': uatData.towers.clear(); uatData.regional.clear(); uatData.national.clear(); uatData.metars.clear(); uatData.texts.clear(); uatData.planes.clear(); uatData.products.clear(); uatData.regionalSeen.clear(); uatData.hazards.clear(); uatData.hazardTime.clear(); uatData.hazardAt.clear(); uatData.shapes.clear(); uatData.up = uatData.down = 0; uatData.firstAt = 0; uatData.radarTime = ''; uatUi.sel = ''; uatUi.radarDirty = true; break;
     case 'trains': trainsUi.snap = null; break;
     case 'satcom': if (satcomUi.snap) satcomUi.snap.messages = []; worker?.postMessage({ type: 'satcom', cmd: 'clear' }); break;
     case 'fleet': fleetUi.snap = null; fleetUi.sel = null; fleetUi.unit = null; try { localStorage.removeItem(KNOWN_KEY); } catch { /* storage blocked */ } break;
@@ -13082,7 +13139,7 @@ function acRowFill(row: HTMLElement, a: Aircraft): void {
   }
   row.classList.toggle('notable', !!hit);
   row.style.setProperty('--nc', hit ? NOTABLE_CAT[hit.cat].color : '');
-  set('id', [info?.reg, info?.typeIcao].filter(Boolean).join(' · ') || (info && !info.done ? 'looking up…' : ''));
+  set('id', [info?.reg, info?.typeIcao].filter(Boolean).join(' · ') || (info && !info.done && !info.failed ? 'looking up…' : ''));
   set('op', info?.owner ?? [info?.maker, info?.type].filter(Boolean).join(' '));
   set('alt', a.alt !== undefined ? `${a.alt.toLocaleString()} ft` : '— ft');
   set('gs', a.gs !== undefined ? `${a.gs} kt` : '— kt');
@@ -13233,21 +13290,42 @@ function renderStationCard(s: AprsStation | undefined): void {
   set('PACKETS', String(s.packets));
 }
 // ---- ADS-B details card: what the frames say plus what the registries know ------------------------------------------
-interface AcInfo { reg?: string; type?: string; typeIcao?: string; maker?: string; owner?: string; country?: string; photo?: string; done: boolean }
+// done: adsbdb answered, with a record or without one; failed: the last try got no answer and is repeated at retryAt
+interface AcInfo { reg?: string; type?: string; typeIcao?: string; maker?: string; owner?: string; country?: string; photo?: string; done: boolean; failed: boolean; busy: boolean; tries: number; retryAt: number }
 const acInfo = new Map<string, AcInfo>();
 let acCardKey = '';
+const AC_LOOKUPS_AT_ONCE = 4;
+const acQueue: string[] = [];
+let acLookups = 0;
 /** Registration / type / operator from the adsbdb registry mirror (free, CORS-friendly), cached per hex. (No route lookup: the callsign→route table is crowd-sourced and often stale.) */
 function lookupAircraft(a: Aircraft): void {
   const key = a.icao;
-  if (acInfo.has(key)) return;
-  const info: AcInfo = { done: false }; acInfo.set(key, info);
-  const jobs: Promise<void>[] = [
-    fetch(`https://api.adsbdb.com/v0/aircraft/${a.icao.toUpperCase()}`).then(r => r.ok ? r.json() : null).then((j: any) => {
-      const x = j?.response?.aircraft; if (!x) return;
-      info.reg = x.registration; info.type = x.type; info.typeIcao = x.icao_type; info.maker = x.manufacturer; info.owner = x.registered_owner; info.country = x.registered_owner_country_name; info.photo = x.url_photo_thumbnail;
-    }).catch(() => undefined),
-  ];
-  void Promise.all(jobs).then(() => { info.done = true; if (state.app === 'adsb') refreshAdsb(); });
+  let info = acInfo.get(key);
+  if (!info) { info = { done: false, failed: false, busy: false, tries: 0, retryAt: 0 }; acInfo.set(key, info); }
+  if (info.done || info.busy || Date.now() < info.retryAt) return;
+  info.busy = true; acQueue.push(key); acLookupNext();
+}
+function acLookupNext(): void {
+  while (acLookups < AC_LOOKUPS_AT_ONCE && acQueue.length) {
+    const key = acQueue.shift()!, info = acInfo.get(key)!;
+    acLookups++;
+    fetch(`https://api.adsbdb.com/v0/aircraft/${key.toUpperCase()}`).then(r => {
+      // adsbdb answers 404 for a hex it has no record of; anything else that is not ok (429, 5xx) is tried again later
+      if (r.status === 404) return null;
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    }).then((j: any) => {
+      const x = j?.response?.aircraft;
+      if (x) { info.reg = x.registration; info.type = x.type; info.typeIcao = x.icao_type; info.maker = x.manufacturer; info.owner = x.registered_owner; info.country = x.registered_owner_country_name; info.photo = x.url_photo_thumbnail; }
+      info.done = true; info.failed = false;
+    }, () => {
+      info.failed = true; info.tries++;
+      info.retryAt = Date.now() + Math.min(15 * 60_000, 30_000 * 2 ** (info.tries - 1));
+    }).finally(() => {
+      info.busy = false; acLookups--; acLookupNext();
+      if (state.app === 'adsb') refreshAdsb();
+    });
+  }
 }
 const ageText = (ms: number) => ms < 1000 ? 'now' : ms < 60_000 ? `${Math.round(ms / 1000)} s ago` : `${Math.round(ms / 60_000)} min ago`;
 /** The selected aircraft's card: rebuilt when the selection or the registry data changes, live fields refreshed every frame. */
@@ -13260,7 +13338,7 @@ function renderAcCard(a: Aircraft | undefined): void {
   const hit = classifyNotable(a.icao, a.flight, a.squawk, info?.owner, info?.reg);
   card.classList.toggle('notable', !!hit);
   card.style.setProperty('--nc', hit ? NOTABLE_CAT[hit.cat].color : '');
-  const key = `${a.icao}|${a.flight ?? ''}|${info?.done ? 1 : 0}|${a.squawk ?? ''}`;
+  const key = `${a.icao}|${a.flight ?? ''}|${info?.done ? 1 : info?.failed ? 2 : 0}|${a.squawk ?? ''}`;
   const call = (a.flight ?? '').trim();
   if (key !== acCardKey) {
     acCardKey = key;
@@ -13274,7 +13352,7 @@ function renderAcCard(a: Aircraft | undefined): void {
     if (info?.country) lines.push(`<div class="accard-country">${esc(info.country)}</div>`);
     // the squawk, and what 7500, 7600 and 7700 mean, in red
     if (a.squawk) { const why = squawkMeaning(a.squawk); lines.push(`<div class="accard-sq${why ? ' alert' : ''}">squawk ${esc(a.squawk)}${why ? ` · ${why}` : ''}</div>`); }
-    if (!lines.length) lines.push(`<div class="accard-country">${info && !info.done ? 'looking up the registry…' : info?.done ? 'not in the registry' : ''}</div>`);
+    if (!lines.length) lines.push(`<div class="accard-country">${info?.done ? 'not in the registry' : info?.failed ? 'registry lookup failed, trying again' : info ? 'looking up the registry…' : ''}</div>`);
     const side = info?.photo ? `<img class="accard-photo" src="${esc(info.photo)}" alt="">` : '';
     card.innerHTML = `
       <div class="accard-bar">
@@ -13339,21 +13417,22 @@ function askDeleteCapture(name: string): void {
   el.id = 'cap-del'; el.className = 'modal';
   el.innerHTML = `<div class="modal-card"><h3>Delete capture?</h3><p>${esc(name)} and its .txt sidecar are removed from this browser for good.</p><div class="modal-actions"><button id="cap-keep" class="chip">KEEP</button><button id="cap-delete" class="chip primary">DELETE</button></div></div>`;
   document.body.appendChild(el);
-  const close = () => { el.remove(); document.removeEventListener('keydown', esc1); };
-  const esc1 = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
-  document.addEventListener('keydown', esc1);
+  const close = () => el.remove();
   el.onclick = (e) => { if (e.target === el) close(); };
   $('cap-keep').onclick = close;
   $('cap-delete').onclick = () => { worker?.postMessage({ type: 'capture', cmd: 'remove', name }); close(); };
 }
 
 // ---- worker / audio / radio -----------------------------------------------------------------------------------
+const supportHooks = new URLSearchParams(location.search).has('debug');
 function ensureWorker(): Worker {
   if (worker) return worker;
   worker = new Worker('./build/dsp-worker.js', { type: 'module' });
-  (window as unknown as { mmFeed: (m: unknown) => void }).mmFeed = (m) => worker!.onmessage!({ data: m } as MessageEvent);   // support hook: inject a worker message
-  (window as unknown as { mmWorker: (m: unknown) => void }).mmWorker = (m) => worker!.postMessage(m);                             // support hook: send the worker a message
-  (window as unknown as { mmTune: (hz: number) => void }).mmTune = (hz) => tune(hz);                                               // support hook: tune the radio
+  if (supportHooks) {
+    (window as unknown as { mmFeed: (m: unknown) => void }).mmFeed = (m) => worker!.onmessage!({ data: m } as MessageEvent);   // support hook: inject a worker message
+    (window as unknown as { mmWorker: (m: unknown) => void }).mmWorker = (m) => worker!.postMessage(m);                             // support hook: send the worker a message
+    (window as unknown as { mmTune: (hz: number) => void }).mmTune = (hz) => tune(hz);                                               // support hook: tune the radio
+  }
   worker.onmessage = (e: MessageEvent) => {
     const m = e.data;
     switch (m.type) {
@@ -13367,7 +13446,7 @@ function ensureWorker(): Worker {
       // a sweep steers its gain from the 'sweep' message instead: see there
       case 'health': { const lost = radio?.delivery.note(performance.now()) ?? '', pops = audioHealthNote(); const extra = [lost, pops].filter(Boolean).join(' · '); lastHealth = extra ? `${m.line} · ${extra}` : m.line; } loraDelivery(); lastLevel = m.levelDb; loraGain.level = state.app === 'lora' ? m.lora ?? null : null; refreshReadout(); if (state.app !== 'lookingglass' && state.app !== 'search' && state.app !== 'spectrum') agcStep(m.rms as number); log(`${state.board || 'HackRF'} ${lastHealth}`); if (m.audio) log(`audio: peak=${Math.round(m.audioPeak)}/32000 ${m.audioPeak > 2500 ? '- demod producing audio' : '- silent (no modulation / no signal)'}`); break;
       case 'log': log(m.line); break;
-      case 'packet': { if (state.app === 'ham') { const s = state.ham.sat; s.packets.unshift(`${new Date().toTimeString().slice(0, 8)} ${m.line as string}`); if (s.packets.length > 100) s.packets.length = 100; const pk = q('#sat-packet-list'); if (pk) pk.innerHTML = s.packets.map((p, i) => packetRowHtml(p, i, false)).join(''); break; }
+      case 'packet': { if (state.app === 'sat') { const s = state.ham.sat; s.packets.unshift(`${new Date().toTimeString().slice(0, 8)} ${m.line as string}`); if (s.packets.length > 100) s.packets.length = 100; const pk = q('#sat-packet-list'); if (pk) pk.innerHTML = s.packets.map((p, i) => packetRowHtml(p, i, true)).join(''); break; }
         const id = state.app ?? 'x', list = (logs[id] ??= []);
         // a repeat that completed a partial page takes the old line's place rather than adding a second
         const was = typeof m.replaces === 'string' ? list.indexOf(m.replaces) : -1;
@@ -13382,7 +13461,7 @@ function ensureWorker(): Worker {
       case 'hdobj': hdOnObject(m); break;
       case 'ble': onBleAdv(m as { pdu: number[]; db: number; ch: number }); break;
       case 'rds': lastRds = m as typeof lastRds; drawRds(); break;
-      case 'hd': lastHd = m as typeof lastHd; console.log('[hd]', JSON.stringify(m)); drawHd(); break;
+      case 'hd': lastHd = m as typeof lastHd; if (supportHooks) console.log('[hd]', JSON.stringify(m)); drawHd(); break;
       case 'same': onSameAlert(m); break;
       case 'nfmId': onNfmId(m as unknown as NfmId); break;
       case 'table': state.aisTable = m.rows; refreshAis(); break;
@@ -13428,7 +13507,7 @@ function ensureWorker(): Worker {
       case 'atscExport': atscExport(m.csv as string, m.json as string); break;
       case 'atscState': atscSave(m.state); break;
       case 'measured': ppmMeasured?.(m as { offsetHz: number; snrDb: number }); break;
-      case 'fmTap': (window as unknown as { mmFmTap: unknown }).mmFmTap = { rate: m.rate, samples: m.samples }; log(`fm tap: ${(m.samples as Float32Array).length} samples @ ${m.rate}`); break;
+      case 'fmTap': if (supportHooks) (window as unknown as { mmFmTap: unknown }).mmFmTap = { rate: m.rate, samples: m.samples }; log(`fm tap: ${(m.samples as Float32Array).length} samples @ ${m.rate}`); break;
       case 'aircraft': state.aircraft = m.list; state.frames = m.frames; journalAndAnnounce(m.list); refreshAdsb(); break;
       case 'huntPage': onHuntPage(m); break;
       case 'huntState': onHuntState(m); break;
@@ -13499,7 +13578,7 @@ function ensureWorker(): Worker {
       }
       case 'sq': if (m.open !== state.sqOpen) { state.sqOpen = m.open; refreshSquelch(); } break;
       case 'signals': if (scope && state.app === 'lora') scope.setSignals(loraScopeLabels());
-        else if (scope && state.app !== 'lookingglass' && state.app !== 'search') { const c = spanCenter(); lastSignals = m.list as SeenSignal[]; (window as unknown as { mmSignals: SeenSignal[] }).mmSignals = lastSignals; launchAutoPick(); audioAutoPick(); if (state.app === 'prowl') refreshProwlTiles(); scope.setSignals((m.list as { hz: number; db: number; cls: string; conf: number; val: number }[]).map(s => ({ frac: 0.5 + (s.hz - c) / state.rate, val: s.val, text: `${(s.hz / 1e6).toFixed(3)}${s.cls ? ` ${s.cls}${s.conf < 0.6 ? '?' : ''}` : ''} ${Math.round(s.db)}dB` }))); } break;
+        else if (scope && state.app !== 'lookingglass' && state.app !== 'search') { const c = spanCenter(); lastSignals = m.list as SeenSignal[]; if (supportHooks) (window as unknown as { mmSignals: SeenSignal[] }).mmSignals = lastSignals; launchAutoPick(); audioAutoPick(); if (state.app === 'prowl') refreshProwlTiles(); scope.setSignals((m.list as { hz: number; db: number; cls: string; conf: number; val: number }[]).map(s => ({ frac: 0.5 + (s.hz - c) / state.rate, val: s.val, text: `${(s.hz / 1e6).toFixed(3)}${s.cls ? ` ${s.cls}${s.conf < 0.6 ? '?' : ''}` : ''} ${Math.round(s.db)}dB` }))); } break;
       case 'monitor': onMonitor(m); break;
       case 'digi': { const g = state.ham.digi; g.text += m.text as string; if (g.text.length > 4000) g.text = g.text.slice(-3000); const el = q('#digi-text'); if (el) { el.textContent = g.text; el.scrollTop = el.scrollHeight; } break; }
       case 'digiStatus': {
@@ -13567,28 +13646,33 @@ function ensureWorker(): Worker {
   return worker;
 }
 
+let audioBuilding: Promise<AudioContext> | null = null;
+async function buildAudio(): Promise<AudioContext> {
+  // latencyHint 'playback' asks the browser for a larger output buffer. The default low-latency buffer (~24 ms on
+  // this hardware) glitches at the device layer under any load and is heard as an occasional pop, even though the
+  // samples we render are clean. A receiver has no need for low latency, so trade ~150 ms of delay for a buffer the
+  // device can sustain. Confirmed on a bench HackRF: pops with the default buffer, none with this.
+  const ctx = new AudioContext({ sampleRate: 48_000, latencyHint: 'playback' });
+  try { await ctx.audioWorklet.addModule('./audio-worklet.js'); } catch (e) { void ctx.close().catch(() => undefined); throw e; }
+  // 6 outputs where the device has them; the unused four stay silent and a stereo destination downmixes them away
+  const node = playerNode = new AudioWorkletNode(ctx, 'mayhem-player', { outputChannelCount: [ctx.destination.maxChannelCount >= 6 ? 6 : 2] });
+  appGain = ctx.createGain(); applyAppGain();
+  muteGain = ctx.createGain(); muteGain.gain.value = state.muted ? 0 : 1;
+  node.connect(appGain); appGain.connect(muteGain); muteGain.connect(ctx.destination);
+  // The worklet reports its pop counters here, about once a second when they change, so the health line can say
+  // whether a click was an audio underrun or an overflow drop (as against a USB sample loss from the radio).
+  node.port.onmessage = (e) => { const d = e.data; if (d && d.type === 'audiodiag') { audioDiag.underruns = d.underruns; audioDiag.concealed = d.concealed ?? 0; audioDiag.overflowDrops = d.overflowDrops; } };
+  const ch = new MessageChannel();
+  node.port.postMessage({ port: ch.port1 }, [ch.port1]);
+  audioPort = ch.port2;
+  if (worker) { worker.postMessage({ type: 'audioPort', port: audioPort }, [audioPort]); audioPort = null; }
+  // set only once the graph is whole: a worklet that failed to load leaves it null, so the next call builds again
+  audioCtx = ctx;
+  hdApplySurround();
+  return ctx;
+}
 async function ensureAudio(): Promise<void> {
-  if (!audioCtx) {
-    // latencyHint 'playback' asks the browser for a larger output buffer. The default low-latency buffer (~24 ms on
-    // this hardware) glitches at the device layer under any load and is heard as an occasional pop, even though the
-    // samples we render are clean. A receiver has no need for low latency, so trade ~150 ms of delay for a buffer the
-    // device can sustain. Confirmed on a bench HackRF: pops with the default buffer, none with this.
-    audioCtx = new AudioContext({ sampleRate: 48_000, latencyHint: 'playback' });
-    await audioCtx.audioWorklet.addModule('./audio-worklet.js');
-    // 6 outputs where the device has them; the unused four stay silent and a stereo destination downmixes them away
-    const node = playerNode = new AudioWorkletNode(audioCtx, 'mayhem-player', { outputChannelCount: [audioCtx.destination.maxChannelCount >= 6 ? 6 : 2] });
-    appGain = audioCtx.createGain(); applyAppGain();
-    muteGain = audioCtx.createGain(); muteGain.gain.value = state.muted ? 0 : 1;
-    node.connect(appGain); appGain.connect(muteGain); muteGain.connect(audioCtx.destination);
-    // The worklet reports its pop counters here, about once a second when they change, so the health line can say
-    // whether a click was an audio underrun or an overflow drop (as against a USB sample loss from the radio).
-    node.port.onmessage = (e) => { const d = e.data; if (d && d.type === 'audiodiag') { audioDiag.underruns = d.underruns; audioDiag.concealed = d.concealed ?? 0; audioDiag.overflowDrops = d.overflowDrops; } };
-    const ch = new MessageChannel();
-    node.port.postMessage({ port: ch.port1 }, [ch.port1]);
-    audioPort = ch.port2;
-    if (worker) { worker.postMessage({ type: 'audioPort', port: audioPort }, [audioPort]); audioPort = null; }
-    hdApplySurround();
-  }
+  const ctx = audioCtx ?? await (audioBuilding ??= buildAudio().finally(() => { audioBuilding = null; }));
   // A browser will not start audio until the page has been interacted with. When the radio comes up on its own
   // at start-up there has been no gesture yet, so a refusal here is expected and must not stop the receiver: the
   // first tap anywhere resumes it.
@@ -13596,7 +13680,7 @@ async function ensureAudio(): Promise<void> {
   // later resume() runs inside one. Awaited, that parked the radio's start-up behind audio forever, because the
   // listener that makes that later call (armAudioResume) was only set up after this line.
   armAudioResume();
-  void audioCtx.resume().catch(() => { /* resumed on the first gesture instead */ });
+  void ctx.resume().catch(() => { /* resumed on the first gesture instead */ });
 }
 let audioArmed = false;
 /** The audio player, told to keep a deeper cushion while the tab is hidden. */
@@ -13641,7 +13725,7 @@ function syncKeepAwake(): void {
 }
 document.addEventListener('visibilitychange', () => { syncKeepAwake(); playerNode?.port.postMessage({ type: 'cushion', sec: document.hidden ? 0.6 : 0.2 }); });
 setInterval(syncKeepAwake, 2_000);
-(window as unknown as { mmAwake: () => unknown }).mmAwake = () => ({ running: !!radio?.running, lock: !!awakeRelease, asked: awakeAsked, tone: !!awakeTone, audio: audioCtx?.state ?? 'none' });   // support hook: keep-awake state
+if (supportHooks) (window as unknown as { mmAwake: () => unknown }).mmAwake = () => ({ running: !!radio?.running, lock: !!awakeRelease, asked: awakeAsked, tone: !!awakeTone, audio: audioCtx?.state ?? 'none' });   // support hook: keep-awake state
 /** Called from anything that means "the user wants to hear this now". */
 function wakeAudio(): void {
   if (audioCtx && audioCtx.state !== 'running') void audioCtx.resume();
@@ -13656,6 +13740,7 @@ async function connect(dev?: USBDevice): Promise<void> {
   // decoder went deaf until you reconnected.
   if (connecting) return;
   connecting = true;
+  let opened = false, failed = false;
   hideHint();                       // a fresh attempt clears a stale hint from the last one
   try {
     // A device this origin was already granted skips the chooser (and works without a click gesture).
@@ -13683,7 +13768,7 @@ async function connect(dev?: USBDevice): Promise<void> {
         setStatus('RTL-SDR support is not ready yet', false);
         return;
       }
-      await connectRtl(d, events); return;
+      await connectRtl(d, events); opened = true; return;
     }
     const r = new HackRf(d, {
       ...events,
@@ -13711,7 +13796,7 @@ async function connect(dev?: USBDevice): Promise<void> {
     refreshLauncherLimits();
     applyLauncherView();          // now we know how wide it can go, show the whole band rather than a slice
     await r.open();
-    radioOpened = d;
+    radioOpened = d; opened = true;
     btn.textContent = 'DISCONNECT'; syncRadioPanel();
     hideHint();                     // claimed — any "device busy / not found" hint is now stale
     await r.run();
@@ -13720,10 +13805,12 @@ async function connect(dev?: USBDevice): Promise<void> {
     log(`connect failed: ${err.message}`);
     setStatus(err.name === 'NotFoundError' ? 'no device chosen' : `error: ${err.message}`, false);
     showHint(err);
+    failed = true;
   } finally {
     connecting = false;
     btn.textContent = 'CONNECT';
-    setStatus(state.board ? `${state.board} disconnected` : 'disconnected', false);
+    // a call that never opened a radio, or that failed, keeps the status it set (error, PortaPack, RTL-SDR not ready)
+    if (opened && !failed) setStatus(state.board ? `${state.board} disconnected` : 'disconnected', false);
     radio = null; radioDev = null;
     refreshLauncherLimits();
     syncRadioPanel();
@@ -13824,39 +13911,63 @@ function scrollHints(): void {
     el.classList.toggle('sh-can-t', v && el.scrollTop > 2);
     el.classList.toggle('sh-can-b', v && el.scrollTop + el.clientHeight < el.scrollHeight - 2);
   };
-  const arm = () => {
-    for (const el of qa<HTMLElement>(SEL)) {
-      let hints = el.querySelectorAll<HTMLElement>(':scope > .sh');
-      if (hints.length !== 4) {
-        hints.forEach(h => h.remove());
-        for (const k of ['l', 't', 'r', 'b']) { const i = document.createElement('i'); i.className = `sh sh-${k}`; if (k === 'l' || k === 't') el.prepend(i); else el.append(i); }
-      } else {
-        // the trailing hints must stay last so `bottom: 0` / `right: 0` stick to the far edge
-        const r = el.querySelector<HTMLElement>(':scope > .sh-r')!, b = el.querySelector<HTMLElement>(':scope > .sh-b')!;
-        if (b !== el.lastElementChild || r !== b.previousElementSibling) { el.append(r); el.append(b); }
-      }
-      update(el);
+  const withHosts = (el: HTMLElement | null, each: (e: HTMLElement) => void) => { for (let e = el; e; e = e.parentElement?.closest<HTMLElement>(SEL) ?? null) each(e); };
+  // a nested scroller that grows changes its outer scroller's scrollHeight but not that scroller's own box
+  const sized = new ResizeObserver(es => { for (const e of es) if (e.target.isConnected) withHosts(e.target as HTMLElement, update); else sized.unobserve(e.target); });
+  const armOne = (el: HTMLElement) => {
+    let hints = el.querySelectorAll<HTMLElement>(':scope > .sh');
+    if (hints.length !== 4) {
+      hints.forEach(h => h.remove());
+      for (const k of ['l', 't', 'r', 'b']) { const i = document.createElement('i'); i.className = `sh sh-${k}`; if (k === 'l' || k === 't') el.prepend(i); else el.append(i); }
+    } else {
+      // the trailing hints must stay last so `bottom: 0` / `right: 0` stick to the far edge
+      const r = el.querySelector<HTMLElement>(':scope > .sh-r')!, b = el.querySelector<HTMLElement>(':scope > .sh-b')!;
+      if (b !== el.lastElementChild || r !== b.previousElementSibling) { el.append(r); el.append(b); }
     }
+    sized.observe(el);
+    update(el);
   };
+  const arm = () => { for (const el of qa<HTMLElement>(SEL)) armOne(el); };
+  const ours = (n: Node) => n instanceof HTMLElement && n.classList.contains('sh');
   // re-arm synchronously (the observer runs before the next paint), so a list that just re-rendered never shows a
-  // frame without its glow — that gap read as flicker
-  let arming = false;
-  const rearm = () => { if (arming) return; arming = true; try { arm(); } finally { arming = false; } };
+  // frame without its glow — that gap read as flicker. Only scrollers a change touched are measured again.
+  const rearm = (records: MutationRecord[]) => {
+    const dirty = new Set<HTMLElement>();
+    for (const r of records) {
+      if ([...r.addedNodes, ...r.removedNodes].every(ours)) continue;
+      withHosts(r.target instanceof Element ? r.target.closest<HTMLElement>(SEL) : null, e => dirty.add(e));
+      for (const n of r.addedNodes) if (n instanceof HTMLElement && !ours(n)) {
+        if (n.matches(SEL)) dirty.add(n);
+        n.querySelectorAll<HTMLElement>(SEL).forEach(e => dirty.add(e));
+      }
+    }
+    dirty.forEach(armOne);
+  };
   new MutationObserver(rearm).observe(document.body, { childList: true, subtree: true });
-  window.addEventListener('resize', rearm);
+  window.addEventListener('resize', arm);
   document.addEventListener('scroll', (e) => { const el = e.target as HTMLElement; if (el instanceof HTMLElement && el.matches(SEL)) update(el); }, true);
   arm();
 }
+// each dialog's own way out; a dialog without one closes the way a tap outside it does
+const MODAL_DISMISS = '#tx-cancel, #bias-cancel, #cap-keep, #fl-plan-cancel, #fl-range-close, #fl-force-close, #fl-keys-close';
 function bindDesktop(): void {
   window.addEventListener('keydown', (e) => {
     // The Firmware tool owns the HackRF while it is open: no shortcut may reach the radio (C would CONNECT).
     if (firmwareOpen()) { if (e.key === 'Escape') void closeFirmware(); return; }
-    if (state.app === 'analyzer' && analyzerUi.onKey(e)) { e.preventDefault(); return; }
-    if (state.app === 'spectrum' && spectrumUi.onKey(e)) { e.preventDefault(); return; }
+    // A dialog, Settings or the RADIO panel over the app keeps every shortcut from the app underneath; Escape closes it.
+    const modal = q<HTMLElement>('body > .modal');
+    if (modal) {
+      if (e.key === 'Escape') { const no = q<HTMLElement>(MODAL_DISMISS, modal); if (no) no.click(); else modal.click(); }
+      return;
+    }
     // Any field you type into keeps its keys: a textarea or select passing a 'c' through would toggle CONNECT and
     // drop the radio mid-session.
     const t = e.target as HTMLElement | null;
-    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+    const typing = !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+    if (radioPanelOpen() || settingsOpen()) { if (e.key === 'Escape' && !typing) { if (radioPanelOpen()) closeRadioPanel(); else closeSettings(); } return; }
+    if (state.app === 'analyzer' && analyzerUi.onKey(e)) { e.preventDefault(); return; }
+    if (state.app === 'spectrum' && spectrumUi.onKey(e)) { e.preventDefault(); return; }
+    if (typing) return;
     const tunable = !state.app || state.app === 'audio' || state.app === 'capture' || state.app === 'pager' || state.app === 'aprs' || state.app === 'ais' || state.app === 'ert' || state.app === 'lora' || state.app === 'acars' || state.app === 'devices' || state.app === 'analyzer' || state.app === 'liveeye';
     // start typing a number (or F) to key in a frequency; a focused readout digit already took its own keystroke
     if ((tunable || state.app === 'ham') && !e.defaultPrevented && !e.ctrlKey && !e.metaKey && !e.altKey && /^[0-9.,fF]$/.test(e.key)) {
@@ -13877,7 +13988,7 @@ function bindDesktop(): void {
       case ' ': if (state.app === 'audio') { setScanning(!state.scanning); e.preventDefault(); } break;
       case 'l': case 'L': $('log-toggle').click(); break;
       case 'x': case 'X': toggleMute(); break;
-      case 'Escape': if (radioPanelOpen()) closeRadioPanel(); else if (settingsOpen()) closeSettings(); else if (adsbFull && state.app === 'adsb') setAdsbFull(false); else if (meters.full && state.app === 'ert') setMetersFull(false); else if (fleetUi.full && state.app === 'fleet') setFleetFull(false); else if (loraUi.full && state.app === 'lora') setLoraFull(false); else if (sondeUi.full && state.app === 'sondes') setSondeFull(false); else if (trainsUi.full && state.app === 'trains') setTrainsFull(false); else if (state.app) open(null); break;
+      case 'Escape': if (adsbFull && state.app === 'adsb') setAdsbFull(false); else if (meters.full && state.app === 'ert') setMetersFull(false); else if (fleetUi.full && state.app === 'fleet') setFleetFull(false); else if (loraUi.full && state.app === 'lora') setLoraFull(false); else if (sondeUi.full && state.app === 'sondes') setSondeFull(false); else if (trainsUi.full && state.app === 'trains') setTrainsFull(false); else if (state.app) open(null); break;
     }
   });
   // chip strips, the app strips and lists scroll with a held mouse button (touch already pans natively); a real drag
@@ -14233,8 +14344,7 @@ async function drawRadioList(): Promise<void> {
   box.onclick = async e => {
     const t = e.target as HTMLElement;
     const use = t.closest<HTMLElement>('[data-rpuse]'), fg = t.closest<HTMLElement>('[data-rpforget]');
-    if (t.closest('[data-rpoff]')) disconnectRadio();
-    else if (use) await useRadio(ds[Number(use.dataset.rpuse)]);
+    if (use) await useRadio(ds[Number(use.dataset.rpuse)]);
     else if (fg) {
       const d = ds[Number(fg.dataset.rpforget)];
       if (d === radioDev) { radioUserOff = true; await radioRelease(); }
@@ -14323,13 +14433,7 @@ function tunerGainText(): string {
   return `${rtlRadio()?.tunerAgc ? 'tuner AGC' : `${rtlGainDb()} dB`} · 0–${RTL_MAX_GAIN_DB}`;
 }
 function bbDesc(h: HackRf): string {
-  return h.bbFilterHz ? 'Set by hand' : `AUTO follows the sample rate: ${mhzTxt(bbAuto(state.rate))} now`;
-}
-/** The filter libhackrf picks for a rate: the widest one under it. */
-function bbAuto(rate: number): number {
-  let chosen = BB_FILTER_BW[0];
-  for (const bw of BB_FILTER_BW) { if (bw < rate) chosen = bw; else break; }
-  return chosen;
+  return h.bbFilterHz ? 'Set by hand' : `AUTO follows the sample rate: ${mhzTxt(bbFor({ ...h.snapshot(), bbHz: 0, rateHz: state.rate }))} now`;
 }
 function bindRadioPanel(view: HTMLElement): void {
   const el = <T extends HTMLElement>(id: string) => q<T>('#' + id, view);
