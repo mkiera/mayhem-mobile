@@ -102,12 +102,11 @@ fun SondesScreen(accent: Color) {
     var held by remember { mutableStateOf<List<SondeRow>?>(null) }
     var heldLog by remember { mutableStateOf<List<String>?>(null) }
     // where you are, for "from you" and the map (only when location is already allowed)
-    LaunchedEffect(Unit) { Geo.start(ctx) }
     val now = produceState(System.currentTimeMillis()) { while (true) { delay(250); value = System.currentTimeMillis() } }.value
     val me = fix ?: Geo.lastKnownPos()
     // what SondeHub knows near you, refreshed every 30 s while Sondes is open
     val net by SondeHub.net.collectAsState()
-    LaunchedEffect(Unit) { while (true) { (Geo.fix.value ?: Geo.lastKnownPos())?.let { SondeHub.poll(it.first, it.second) }; delay(1000) } }
+    LaunchedEffect(Unit) { while (true) { SondeHub.poll(); delay(1000) } }
 
     val live = snap?.sondes ?: emptyList()
     val sondes = held ?: live
@@ -164,7 +163,7 @@ fun SondesScreen(accent: Color) {
     PacketFrame(accent, Apps.sondesLog, tag = "BALLOONS", title = "WEATHER BALLOONS", emptyKey = "sondes", waterfall = wf,
         onWaterfall = { Apps.setWaterfall(MayhemApp.SONDES, !wf) },
         lamp = {
-            if (live.isNotEmpty()) Lamp("${live.size} SONDE${if (live.size == 1) "" else "S"}", Palette.ok)
+            if (live.isNotEmpty() && radioUp()) Lamp("${live.size} SONDE${if (live.size == 1) "" else "S"}", Palette.ok)
             else ListenLamp()
         },
         controls = {
@@ -220,7 +219,7 @@ private fun SondeSummary(snap: SondeSnap?, bandId: String, accent: Color) {
     val ch = snap?.channels?.size ?: 0
     val text = if (n > 0) "$n SONDE${if (n == 1) "" else "S"} · $hunt"
         else hunt + if (ch > 0) " · trying $ch carrier${if (ch == 1) "" else "s"}" else ""
-    Text(text, color = if (n > 0) accent else Palette.muted, fontFamily = Mono, fontWeight = FontWeight.Bold, fontSize = d.sp(10f), letterSpacing = 1.sp,
+    Text(orDash(text), color = if (n > 0) accent else Palette.muted, fontFamily = Mono, fontWeight = FontWeight.Bold, fontSize = d.sp(10f), letterSpacing = 1.sp,
         maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 

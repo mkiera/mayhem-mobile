@@ -56,15 +56,10 @@ class MainActivity : ComponentActivity(), Geo.Asker {
     private var rxThread: Thread?
         get() = RadioConnection.rxThread
         set(v) { RadioConnection.rxThread = v }
-    private val locationOff = MutableStateFlow(false)
-    private var askTapped = false
-    private val locationAsk = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
-        Geo.start(this); geoFollow()
-        // Android answers a refused-for-good ask at once, with no dialog: only the app's settings can allow it then
-        if (askTapped && !Geo.granted(this) && r.keys.none { shouldShowRequestPermissionRationale(it) }) locationOff.value = true
-        askTapped = false
+    private val locationAsk = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        com.rocketgod.mayhem.core.LocationGate.answered(this); geoFollow()
     }
-    override fun askLocation(perms: Array<String>, tapped: Boolean) { askTapped = tapped; locationAsk.launch(perms) }
+    override fun askLocation(perms: Array<String>) { locationAsk.launch(perms) }
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
@@ -168,6 +163,7 @@ class MainActivity : ComponentActivity(), Geo.Asker {
         com.rocketgod.mayhem.core.Military.init(this)
         com.rocketgod.mayhem.core.atlas.Atlas.init(this)
         com.rocketgod.mayhem.core.Geo.init(this)
+        com.rocketgod.mayhem.core.LocationGate.init(this)
         com.rocketgod.mayhem.core.Gmrs.init(this)
         com.rocketgod.mayhem.core.ham.HamSpots.init(this)
         com.rocketgod.mayhem.core.analyzer.Analyzer.init(filesDir)
@@ -202,14 +198,6 @@ class MainActivity : ComponentActivity(), Geo.Asker {
             val st by status.collectAsState()
             val c by connected.collectAsState()
             MayhemScreen(status = st, connected = c)
-            val off by locationOff.collectAsState()
-            if (off) com.rocketgod.mayhem.ui.LocationOffDialog(
-                onSettings = {
-                    locationOff.value = false
-                    runCatching { startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.fromParts("package", packageName, null))) }
-                        .onFailure { Diag.log("location: could not open the app settings (${it.message})") }
-                },
-                onDismiss = { locationOff.value = false })
             val report by crash.collectAsState()
             report?.let { r ->
                 com.rocketgod.mayhem.ui.CrashDialog(CrashReport.headline(r),
@@ -276,7 +264,6 @@ class MainActivity : ComponentActivity(), Geo.Asker {
         if (netOn && !RtlTcp.wanted) RtlTcp.connect()
         if (!handleIntent(intent)) autoConnect()
         debugExtras(intent)
-        Geo.request(this)
         AppUpdates.check(this)
     }
 
@@ -315,6 +302,7 @@ class MainActivity : ComponentActivity(), Geo.Asker {
         super.onResume()
         hideStatusBar()
         if (!radioRunning() && !askingPermission) autoConnect(quiet = true)
+        com.rocketgod.mayhem.core.LocationGate.recheck()
     }
 
     /** Full screen: the status bar stays hidden, and a swipe down from the top shows it for a moment. The system brings

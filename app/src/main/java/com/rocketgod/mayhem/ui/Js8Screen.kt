@@ -120,7 +120,6 @@ fun Js8Screen(accent: Color) {
     var focusAt by remember { mutableStateOf<Pair<Double, Double>?>(null) }
     var jump by remember { mutableStateOf<String?>(null) }
     val now = produceState(System.currentTimeMillis()) { while (true) { delay(250); value = System.currentTimeMillis() } }.value
-    LaunchedEffect(Unit) { Geo.start(ctx) }
     // frames go out on their slot boundaries while the screen is up
     LaunchedEffect(Unit) { while (true) { delay(100); Js8.pump() } }
     LaunchedEffect(Unit) { Js8.loadDictionary() }
@@ -154,12 +153,12 @@ fun Js8Screen(accent: Color) {
     }
 
     val face: @Composable () -> Unit = {
-        FreqCard(accent, tag = "JS8", title = "HF MESSAGING", freq = s.dial, meter = level / 40f, left = "SIGNAL +%.0f dB".format(level),
-            right = if (s.activity.isNotEmpty()) "${s.activity.size} frames" else "nothing decoded yet",
+        FreqCard(accent, tag = "JS8", title = "HF MESSAGING", freq = s.dial, meter = level / 40f, left = orDash("SIGNAL +%.0f dB".format(level), "SIGNAL"),
+            right = if (s.activity.isNotEmpty()) orDash("${s.activity.size} frames") else "nothing decoded yet",
             onTune = { Js8.tune(it) },
             lamp = {
                 if (sending) Lamp("SENDING", Palette.danger, blink = true)
-                else if (s.stations.isNotEmpty()) Lamp("${s.stations.size} HEARD", Palette.ok)
+                else if (s.stations.isNotEmpty() && radioUp()) Lamp("${s.stations.size} HEARD", Palette.ok)
                 else ListenLamp()
             })
     }
@@ -255,7 +254,7 @@ private fun J8Head(s: Js8.State, now: Long, accent: Color) {
             for (m in JS8_MODES) {
                 val p = m.period * 1000L; val left = ceil((p - now % p) / 1000.0).toInt()
                 val on = s.speeds[m.id] != false
-                Text("${m.label} $left s", color = if (m.id == s.txSpeed) accent else if (on) Palette.ink else Palette.muted, fontFamily = Mono,
+                Text("${m.label} ${orDash("$left s")}", color = if (m.id == s.txSpeed) accent else if (on) Palette.ink else Palette.muted, fontFamily = Mono,
                     fontWeight = if (m.id == s.txSpeed) FontWeight.Bold else FontWeight.Medium, fontSize = d.sp(10f), maxLines = 1)
             }
             Text("${Js8.utc(now)} UTC", color = Palette.muted, fontFamily = Mono, fontSize = d.sp(10f), maxLines = 1, modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.End)

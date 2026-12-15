@@ -142,7 +142,7 @@ fun UatScreen(accent: Color) {
     var layers by rememberSaveable { mutableStateOf(setOf("radar", "national", "lightning", "gairmet", "traffic", "airports")) }
     var altFt by rememberSaveable { mutableIntStateOf(8000) }
     fun on(k: String) = k in layers
-    LaunchedEffect(Unit) { Geo.start(ctx); Airports.load(ctx) }
+    LaunchedEffect(Unit) { Airports.load(ctx) }
     val now = produceState(System.currentTimeMillis()) { while (true) { delay(1000); value = System.currentTimeMillis() } }.value
     val liveSnap = remember(version, now / 2000, airportsLoaded) { Apps.uat.snapshot() }
     // PAUSE holds the map, the cards and the log still for reading; decoding carries on and RESUME catches up
@@ -213,7 +213,7 @@ fun UatScreen(accent: Color) {
             "$towers TOWER${if (towers == 1) "" else "S"} · ${Math.round(snap.up / mins)} UPLINKS/MIN · ${snap.metars.size} AIRPORTS · ${snap.planes.size} AIRCRAFT" +
                 (if (snap.radarTime.isNotEmpty()) " · RADAR ${snap.radarTime}" else "")
         else "listening on 978 MHz for FIS-B towers and aircraft"
-        Text(text, color = if (snap.up > 0 || snap.down > 0) accent else Palette.muted, fontFamily = Mono, fontWeight = FontWeight.Bold,
+        Text(orDash(text), color = if (snap.up > 0 || snap.down > 0) accent else Palette.muted, fontFamily = Mono, fontWeight = FontWeight.Bold,
             fontSize = d.sp(10f), letterSpacing = 1.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 
@@ -313,7 +313,7 @@ fun UatScreen(accent: Color) {
         onWaterfall = { Apps.setWaterfall(MayhemApp.UAT, !wf) },
         widePane = uatPane,
         lamp = {
-            if (snap.up > 0 || snap.down > 0) Lamp("RECEIVING", Palette.ok)
+            if ((snap.up > 0 || snap.down > 0) && radioUp()) Lamp("RECEIVING", Palette.ok)
             else ListenLamp()
         },
         controls = { summary() },

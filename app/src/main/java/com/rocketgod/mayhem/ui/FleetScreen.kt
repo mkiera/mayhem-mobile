@@ -258,7 +258,6 @@ fun FleetScreen(accent: Color) {
     if (rangesOpen) RangesDialog(accent) { rangesOpen = false }
     if (forceOpen) ForceDialog(accent, force?.hz ?: live?.centerHz ?: scan.windows.getOrNull(scan.idx)?.hz ?: 0L) { forceOpen = false }
     val now = produceState(System.currentTimeMillis()) { while (true) { delay(250); value = System.currentTimeMillis() } }.value
-    LaunchedEffect(Unit) { Geo.start(ctx) }
     LaunchedEffect(fix) { Apps.fleetRef(fix) }
     // the band scan, AUTO, the lock and the follow run while the screen is up
     LaunchedEffect(Unit) { while (true) { delay(500); Apps.fleetTick(System.currentTimeMillis()); DispatchRec.tick(System.currentTimeMillis()) } }
@@ -472,7 +471,8 @@ fun FleetScreen(accent: Color) {
         widePane = { m -> fleetMap(m) }, paneWaterfall = flBottom,
         onWaterfall = { Apps.setWaterfall(MayhemApp.FLEET, !wf) },
         lamp = {
-            if (onAirNow.any { it.emergency }) Lamp("EMERGENCY", Palette.danger, blink = true)
+            if (!radioUp()) NoRadioLamp()
+            else if (onAirNow.any { it.emergency }) Lamp("EMERGENCY", Palette.danger, blink = true)
             else if (onAirNow.isNotEmpty()) Lamp("${onAirNow.size} ON AIR", Palette.ok, blink = true)
             else if (s != null && s.systems.isNotEmpty()) Lamp("${s.systems.size} SYSTEM${if (s.systems.size == 1) "" else "S"}", Palette.ok)
             else ListenLamp()
@@ -873,10 +873,10 @@ private fun FleetHead(s: FleetSnap?, scan: Dispatch.Scan, now: Long, accent: Col
     val d = rememberDims()
     val w = scan.windows.getOrNull(scan.idx); val c = s?.centerHz ?: w?.hz ?: 0L
     val band = FleetBands.bandAt(Apps.fleetBandList(), c, w?.band ?: "")
-    val scanText = Dispatch.scanText(now)
+    val scanText = if (radioUp()) Dispatch.scanText(now) else "NO RADIO"
     val onAir = s?.calls?.count { it.onAir && it.kind == "call" && !it.outside } ?: 0
     Column(verticalArrangement = Arrangement.spacedBy(d.dp(4f))) {
-        val spanText = if (s != null) "${mhz(s.spanLo, 3)}–${mhz(s.spanHi, 3)} MHz · ${liveCarriers(s, now).size} carriers · ${s.slots} decoding" else ""
+        val spanText = if (s != null) "${mhz(s.spanLo, 3)}–${mhz(s.spanHi, 3)} MHz · ${orDash("${liveCarriers(s, now).size}")} carriers · ${orDash("${s.slots}")} decoding" else ""
         if (d.wide) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(d.dp(8f))) {
             Text(band?.let { "${it.name} MHz" } ?: "", color = accent, fontFamily = Mono, fontWeight = FontWeight.Bold, fontSize = d.sp(11f), letterSpacing = 1.sp, maxLines = 1)
             Text(spanText, color = Glass.muted, fontFamily = Mono, fontSize = d.sp(9f), modifier = Modifier.weight(1f))
@@ -900,9 +900,9 @@ private fun FleetHead(s: FleetSnap?, scan: Dispatch.Scan, now: Long, accent: Col
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(d.dp(6f))) {
             val sites = s?.systems?.sumOf { it.sites.size } ?: 0
             for ((n, l) in listOf("${s?.systems?.size ?: 0}" to "SYSTEMS", "$sites" to "SITES", "${s?.units?.size ?: 0}" to "UNITS", "$onAir" to "ON AIR", "${s?.perMin ?: 0}" to "GRANTS/MIN", "${s?.blocks ?: 0}" to "BLOCKS")) {
-                val air = l == "ON AIR" && onAir > 0
+                val air = l == "ON AIR" && onAir > 0 && radioUp()
                 Column(Modifier.weight(1f).panel(if (air) Palette.ok else Palette.line).padding(horizontal = d.dp(4f), vertical = d.dp(4f)), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(n, color = if (air) Palette.ok else Palette.ink, fontFamily = Mono, fontWeight = FontWeight.Bold, fontSize = d.sp(14f), maxLines = 1, softWrap = false)
+                    Text(orDash(n), color = if (air) Palette.ok else Palette.ink, fontFamily = Mono, fontWeight = FontWeight.Bold, fontSize = d.sp(14f), maxLines = 1, softWrap = false)
                     // a narrow card breaks GRANTS/MIN after the slash rather than spilling out of its card
                     Text(l.replace("/", "/\u200B"), color = Glass.muted, fontFamily = Mono, fontSize = d.sp(7.5f), letterSpacing = 0.4.sp, textAlign = TextAlign.Center, lineHeight = d.sp(9f))
                 }
@@ -930,8 +930,8 @@ private fun LiveBar(s: FleetSnap?, now: Long, audioOn: Boolean, hold: String, lo
             .border(1.dp, col.copy(alpha = if (c != null) 0.9f else 0.6f), shape)).clickable(enabled = c != null) { c?.let { acts.pick(dispatchSel(it)) } }
         .padding(horizontal = d.dp(10f)), verticalArrangement = Arrangement.spacedBy(d.dp(3f), Alignment.CenterVertically)) {
         if (c == null) {
-            Text("LISTENING", color = Palette.muted, fontFamily = Mono, fontWeight = FontWeight.Black, fontSize = d.sp(9f), letterSpacing = 2.sp)
-            Text(if (!audioOn) "audio is off · the calls show below" else acts.who.silentText(s?.calls.orEmpty()).ifEmpty { "nothing clear on the air · ${DispatchView.listenText(hold, lock)}" },
+            Text(if (radioUp()) "LISTENING" else "NO RADIO", color = Palette.muted, fontFamily = Mono, fontWeight = FontWeight.Black, fontSize = d.sp(9f), letterSpacing = 2.sp)
+            Text(if (!radioUp()) NO_RADIO_HINT else if (!audioOn) "audio is off · the calls show below" else acts.who.silentText(s?.calls.orEmpty()).ifEmpty { "nothing clear on the air · ${DispatchView.listenText(hold, lock)}" },
                 color = Glass.muted, fontFamily = Mono, fontSize = d.sp(9.5f), maxLines = 3, lineHeight = d.sp(12.5f))
             return@Column
         }
@@ -1074,7 +1074,7 @@ private fun agencySec(x: SystemRow, s: FleetSnap, col: Color): CardSec? {
 private fun AgencyNoPos() {
     val d = rememberDims()
     val ctx = LocalContext.current
-    Text(AGENCY_NO_POS, color = Palette.muted, fontFamily = Mono, fontSize = d.sp(10f), modifier = Modifier.fillMaxWidth().clickable { Geo.ask(ctx, tapped = true); Geo.start(ctx) }.padding(vertical = d.dp(4f)))
+    Text(AGENCY_NO_POS, color = Palette.muted, fontFamily = Mono, fontSize = d.sp(10f), modifier = Modifier.fillMaxWidth().clickable { com.rocketgod.mayhem.core.LocationGate.reopen(MayhemApp.FLEET); com.rocketgod.mayhem.core.LocationGate.use(ctx, MayhemApp.FLEET) }.padding(vertical = d.dp(4f)))
 }
 
 /** A candidate as the AGENCY section lists it: kind, frequencies matched (or its frequency), distance, call sign and source. */
