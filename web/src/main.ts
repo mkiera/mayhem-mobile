@@ -11,6 +11,7 @@ import { lookupCall, offlineInfo, latLonToGrid, gridToLatLon, distanceBearing, t
 import { SKINS, applySkin, currentSkin, loadSkin } from './theme.js';
 import { initGlassMotion } from './glass.js';
 import { escapeHtml as esc, escapeAttr } from './util/html.js';
+import { NO_DATA, orDash, setRadioOn } from './util/live.js';
 import { dmrSlotHtml, ft8RowHtml, packetRowHtml, qsoRowHtml } from './ham-rows.js';
 import { glyph } from './glyphs.js';
 import { Scope, WF_ICON, centredLabels, rangeLabels, rowToSpec, setWaterfallLut } from './scope.js';
@@ -428,11 +429,13 @@ function toggleMute(): void {
   refreshShell();
 }
 function setStatus(s: string, connected: boolean): void {
-  state.connected = connected;
+  const was = state.connected;
+  state.connected = connected; setRadioOn(connected);
   $('status').textContent = s;
   $('dot').className = 'dot ' + (connected ? 'on' : 'off');
   $('board').textContent = state.board ? `${state.board} · ${state.firmware}` : 'no device';
   if ($('topnav')) refreshShell();
+  if (was !== connected && state.app) redrawLive();
 }
 
 // ---- radio / engine control -----------------------------------------------------------------------------------
@@ -576,7 +579,8 @@ function setSquelch(db: number): void {
 }
 function refreshSquelch(): void {
   if (state.app === 'audio') {
-    if (state.scanning) setLamp(state.sqOpen && state.squelch > 0 ? 'SCAN · SIGNAL' : 'SCAN', 'amber', true);
+    if (!state.connected) setLamp('NO RADIO');
+    else if (state.scanning) setLamp(state.sqOpen && state.squelch > 0 ? 'SCAN · SIGNAL' : 'SCAN', 'amber', true);
     else if (state.squelch > 0 && !state.sqOpen) setLamp('SQUELCHED');
     else setLamp('OPEN', 'ok');
     const r = q('#capr'); if (r) r.textContent = state.squelch ? `SQL ${state.squelch} dB` : 'SQL OFF';
@@ -1640,8 +1644,8 @@ function refreshProwl(): void {
     st.innerHTML = t
       ? `<b>${esc(mhz(t.hz))} MHz &middot; ${esc(state.mode)}</b><span>${esc(t.cls || 'unclassified')} &middot; ${Math.round(t.peak)} dB &middot; ${((performance.now() - t.at) / 1000).toFixed(0)}s</span><span class="dim">speech ${p.score.toFixed(2)}, best ${p.best.toFixed(2)}${t.judged ? '' : ' &middot; deciding'}</span>${t.id ? `<span>${t.emergency ? '<b>EMERGENCY</b> &middot; ' : ''}${esc(t.id)}</span>` : ''}`
       : p.held !== null
-        ? `<b>HOLDING ${esc(mhz(p.held))} MHz</b><span>listening here until you press HUNT</span><span class="dim">${p.seen} in view · ${p.tracks.size} remembered</span>`
-        : `<b>${p.on ? 'HUNTING' : 'STOPPED'}</b><span>${p.seen} in view · ${p.ready} worth a try</span><span class="dim">${p.tracks.size} remembered${p.sweep ? ` · ${esc(p.band || 'this span')}` : ''}</span>`;
+        ? `<b>HOLDING ${esc(mhz(p.held))} MHz</b><span>listening here until you press HUNT</span><span class="dim">${orDash(p.seen)} in view · ${p.tracks.size} remembered</span>`
+        : `<b>${p.on ? 'HUNTING' : 'STOPPED'}</b><span>${orDash(p.seen)} in view · ${orDash(p.ready)} worth a try</span><span class="dim">${p.tracks.size} remembered${p.sweep ? ` · ${esc(p.band || 'this span')}` : ''}</span>`;
   }
   const note = q('#prowl-note'); if (note) note.textContent = p.note;
   const el = q('#prowl-log');
@@ -1952,11 +1956,18 @@ function setLamp(text: string, tone: '' | 'ok' | 'amber' | 'red' = '', blink = f
 /** Light the meter to [frac] of full scale, with a threshold mark at [tick] (both 0..1), and its caption's left side. */
 function setMeter(frac: number, left: string, tick: number | null = null, scale?: [number, string][]): void {
   const ls = qa<HTMLElement>('#leds i'); if (!ls.length) return;
+  if (!state.connected) { frac = 0; left = meterIdle(left); }
   const lit = Math.max(0, Math.min(32, Math.round(frac * 32)));
   ls.forEach((e, i) => { const c = i >= lit ? '' : i < 14 ? 'l1' : i < 22 ? 'l2' : i < 28 ? 'l3' : 'l4'; if (e.className !== c) e.className = c; });
   const m = q<HTMLElement>('#leds s'); if (m) { m.hidden = tick === null; if (tick !== null) m.style.left = `${Math.max(0, Math.min(1, tick)) * 100}%`; }
   const c = q('#capl'); if (c && c.textContent !== left) c.textContent = left;
   if (scale) { const sc = q('#lscale'); if (sc) sc.innerHTML = scaleHtml(scale); }
+}
+/** A meter caption with no radio: its label word and a dash ("SIGNAL —", "SLICE —"), never a stale or made-up level. */
+function meterIdle(left: string): string {
+  if (left.includes(NO_DATA)) return left;
+  const w = left.split(' ')[0] ?? '';
+  return `${/^[A-Z]{3,}$/.test(w) ? w : 'SIGNAL'} ${NO_DATA}`;
 }
 /** Paint hz into the digit readout (leading zeros dimmed down to the MHz units digit). */
 function setFreqDisplay(hz: number): void {
@@ -2099,7 +2110,7 @@ function emptyState(key: string, title?: string, tips?: string[]): string {
   return `<div class="es"><span class="es-g">${glyph(e[0], 'currentColor', 44)}</span><b>${esc(title ?? e[1])}</b><ul>${(tips ?? e[2]).map(t => `<li>${esc(t)}</li>`).join('')}</ul></div>`;
 }
 const listHtml = (id: string, title: string) => `<div class="panel list" id="list-${id}">${EMPTY[id] ? emptyState(id) : `<div class="empty">${title}</div>`}</div>`;
-const logHtml = (id: string, title: string) => countRowHtml(id, '0 DECODED') + listHtml(id, title);
+const logHtml = (id: string, title: string) => countRowHtml(id, `${orDash(0)} DECODED`) + listHtml(id, title);
 
 /** Where the launcher's app strip was scrolled to, kept across app visits so returning home does not snap it back. */
 const launchScroll = { x: 0, y: 0 };
@@ -4153,7 +4164,7 @@ function drawR433(): void {
   if (st) {
     const s = r.stats;
     const lo = (state.freq - (s?.span ?? state.rate) / 2) / 1e6, hi = (state.freq + (s?.span ?? state.rate) / 2) / 1e6;
-    st.innerHTML = s
+    st.innerHTML = !state.connected ? `<div>${NO_DATA}</div>` : s
       ? `<div>WATCHING ${lo.toFixed(2)}–${hi.toFixed(2)} MHz${s.zwave?.length ? ` · Z-WAVE ${s.zwave.map(c => c.toFixed(2)).join(', ')}` : ''}${s.channels ? ` · TUNED TO ${s.channels} BURST${s.channels === 1 ? '' : 'S'} NOW` : ''}</div>`
         + `<div class="muted">${s.followed} bursts followed · ${s.decoded} decoded · ${s.protocols} sensor protocols and every car key and remote run on each${s.badChecksum ? ` · ${s.badChecksum} near misses` : ''}</div>`
       : '<div>listening…</div>';
@@ -4164,7 +4175,7 @@ function drawR433(): void {
   if (c) {
     c.textContent = r.showProtocols
       ? `${r.protocols.length} PROTOCOLS · ALL RUNNING`
-      : `${r.heard.length} DEVICE${r.heard.length === 1 ? '' : 'S'}`;
+      : `${orDash(r.heard.length)} DEVICE${r.heard.length === 1 && state.connected ? '' : 'S'}`;
   }
   drawR433Protocols();
   const el = q('#r433-list');
@@ -4369,7 +4380,7 @@ function drawHunt(): void {
   else if (decoding) setLamp(`DECODING ${decoding}`, 'ok');
   else setLamp(state.connected ? 'HUNTING' : 'NO RADIO', state.connected ? 'amber' : '', state.connected);
   const set = (id: string, v: string) => { const e = q('#' + id); if (e && e.textContent !== v) e.textContent = v; };
-  set('hs-p', String(msgs.length)); set('hs-c', String(hunt.caps.size)); set('hs-a', String(alerts)); set('hs-ch', `${decoding} / ${chans.length}`);
+  set('hs-p', String(orDash(msgs.length))); set('hs-c', String(orDash(hunt.caps.size))); set('hs-a', String(orDash(alerts))); set('hs-ch', `${orDash(decoding)} / ${orDash(chans.length)}`);
   // pages a minute over the last thirty, oldest at the left; a minute with a call-out in it is red
   const counts = new Array(30).fill(0), red = new Array(30).fill(false), end = Date.now();
   for (const m of msgs) { const ago = Math.floor((end - m.at) / 60_000); if (ago >= 0 && ago < 30) { counts[29 - ago]++; if (m.alert) red[29 - ago] = true; } }
@@ -4377,10 +4388,10 @@ function drawHunt(): void {
   const sp = q('#hspark'); if (sp) sp.innerHTML = counts.map((c, i) => `<i class="${c ? (red[i] ? 'r' : 'on') : ''}" style="height:${c ? Math.max(25, 100 * c / top) : 17}%"></i>`).join('');
   // the carriers: AUTO, then each one; a carrier decoding has a live dot, a pinned one is lit
   const ch = q('#hchans');
-  if (ch) ch.innerHTML = `<button class="tl hauto ${hunt.hunting ? 'on' : ''}" data-hauto>${RADAR_SVG}<span><b>AUTO</b><small>${hunt.hunting ? 'hunting' : 'off · tap to hunt'}</small></span></button>` + chans.map(c => {
+  if (ch) ch.innerHTML = `<button class="tl hauto ${hunt.hunting ? 'on' : ''}" data-hauto>${RADAR_SVG}<span><b>AUTO</b><small>${hunt.hunting ? orDash('hunting') : 'off · tap to hunt'}</small></span></button>` + chans.map(c => {
     const pinned = hunt.pinned.includes(c.hz), live = c.listening && !!c.protocol;
-    const sub = c.protocol ? `${c.protocol} ${c.rate}${c.pages ? ` · ${c.pages}p` : ''}` : c.listening ? 'trying' : `${c.db.toFixed(0)} dB`;
-    const bars = Math.max(0, Math.min(5, Math.round(c.db / 6)));
+    const sub = !state.connected ? NO_DATA : c.protocol ? `${c.protocol} ${c.rate}${c.pages ? ` · ${c.pages}p` : ''}` : c.listening ? 'trying' : `${c.db.toFixed(0)} dB`;
+    const bars = state.connected ? Math.max(0, Math.min(5, Math.round(c.db / 6))) : 0;
     return `<button class="tl hch ${pinned ? 'on' : ''} ${live ? 'live' : ''}" data-hch="${c.hz}"><b>${live ? '<i class="dot"></i>' : ''}${(c.hz / 1e6).toFixed(4)}</b><small>${sub}</small><span class="bars">${[0, 1, 2, 3, 4].map(i => `<i class="${i < bars ? 'on' : ''}"></i>`).join('')}</span></button>`;
   }).join('');
   // the feed's head
@@ -4677,7 +4688,7 @@ function refreshWlan(force = false): void {
   if (s) {
     const st = s.stats;
     const zbWhere = st.zbWorker > 0 ? ' on its own core' : st.zbWorker < 0 ? ' inline (its worker did not start)' : '';
-    stats.textContent = `HEARD ${st.wifiFrames} Wi-Fi frames (${st.wifiBad} damaged, ${st.ht} 802.11n, ${st.cck} CCK) · ${st.zbFrames} 802.15.4 · CPU ${st.cpuMs} ms a second for Wi-Fi, ${st.zbCpuMs} for 802.15.4${zbWhere}${st.skipped ? ` · ${st.skipped} bursts skipped` : ''}${st.zbDropped ? ` · ${st.zbDropped} 802.15.4 buffers dropped` : ''}`;
+    stats.textContent = !state.connected ? '' : `HEARD ${st.wifiFrames} Wi-Fi frames (${st.wifiBad} damaged, ${st.ht} 802.11n, ${st.cck} CCK) · ${st.zbFrames} 802.15.4 · CPU ${st.cpuMs} ms a second for Wi-Fi, ${st.zbCpuMs} for 802.15.4${zbWhere}${st.skipped ? ` · ${st.skipped} bursts skipped` : ''}${st.zbDropped ? ` · ${st.zbDropped} 802.15.4 buffers dropped` : ''}`;
   }
   // a notable network or client is announced the first time it is heard this session
   if (s) {
@@ -4916,7 +4927,7 @@ function acStats(ui: AcarsUi, vdl: boolean, rows: AcRow[], now: number, hf = fal
   const tiles: [string, string][] = [['MESSAGES', String(ui.stats.total)], ['AIRCRAFT', String(rows.length)], ['LAST 30 MIN', String(sum)], ['PEAK / MIN', String(peak)]];
   if (vdl) tiles.push(['FRAMES', String(ui.vdl.frames)], ['GROUND STATIONS', String(ui.vdl.stations.size)]);
   if (hf) tiles.push(['FRAMES', String(hfdlUi.stats.reduce((a, c) => a + c.frames, 0))], ['GROUND STATIONS', String(hfdlUi.sq.size)]);
-  return `<div class="ac-tiles">${tiles.map(([k, v]) => `<div><b>${v}</b><small>${k}</small></div>`).join('')}</div>`
+  return `<div class="ac-tiles">${tiles.map(([k, v]) => `<div><b>${orDash(v)}</b><small>${k}</small></div>`).join('')}</div>`
     + `<div class="caption">MESSAGES A MINUTE · last 30 min</div><div class="ac-spark">${spark}<b>${peak}</b><em>30 min ago</em><em class="r">now</em></div>`
     + `<div class="ac-cols"><div><div class="caption">${vdl ? 'FRAMES BY CHANNEL · MHz' : 'MESSAGES BY CHANNEL · MHz'}</div>${acBars(chans, '')}</div>`
     + `<div><div class="caption">TOP AIRLINES · aircraft</div>${acBars(ui.stats.topAirlines(), 'none named yet (by flight number)')}</div>`
@@ -5234,7 +5245,7 @@ function refreshMeters(force = false): void {
   const ertN = devs.filter(d => d.net === MESH_ERT).length, fnN = devs.filter(d => d.net === MESH_FLEXNET).length, pins = metersPins();
   if (meters.full && meters.view === 'log') meters.view = 'cards';
   const sum = q('#mt-sum');
-  if (sum) sum.innerHTML = (nets.length === 0 && ertN === 0 && fnN === 0 ? `<div class="muted">${snap && snap.bursts > 0 ? `${snap.bursts} bursts heard, no network locked yet` : 'watching the band for meters'}</div>` : '')
+  if (sum) sum.innerHTML = (nets.length === 0 && ertN === 0 && fnN === 0 ? `<div class="muted">${!state.connected ? NO_DATA : snap && snap.bursts > 0 ? `${snap.bursts} bursts heard, no network locked yet` : 'watching the band for meters'}</div>` : '')
     + nets.slice(0, 3).map(metersNetLine).join('') + (ertN ? `<div>METERS · ${meterCounts(devs)}</div>` : '')
     + (fnN ? `<div>FLEXNET · ${fnN} base station${fnN === 1 ? '' : 's'}</div>` : '');
   qa<HTMLButtonElement>('[data-mtview]').forEach(b => { const v = b.dataset.mtview; b.classList.toggle('on', v === meters.view); b.textContent = v === 'cards' ? `DEVICES ${devs.length}` : v === 'map' ? `MAP ${pins.length}` : 'LOG'; b.hidden = v === 'log' && meters.full; });
@@ -5316,7 +5327,7 @@ function renderSatcom(view: HTMLElement): void {
       ${egc ? `<div class="row bandstrip">${NCS_CHANNELS.map(([n, hz]) => `<button class="chip" data-schz="${hz}">${n} ${(hz / 1e6).toFixed(3)}</button>`).join('')}</div>`
         : '<div class="caption">TAP A CARRIER · 1545 TO 1555 MHZ</div>'}
       <div id="sc-stats" class="health"></div>
-      ${egc ? `${countRowHtml('satcom', '0 MESSAGES')}<div id="sc-msgs" class="cl-alerts"></div>` : logHtml('satcom', 'listening…')}
+      ${egc ? `${countRowHtml('satcom', `${orDash(0)} MESSAGES`)}<div id="sc-msgs" class="cl-alerts"></div>` : logHtml('satcom', 'listening…')}
       <div class="note about">Inmarsat on L-band, receive only. EGC decodes the broadcasts every Inmarsat-C ship terminal hears on its region's NCS carrier: SafetyNET (NAVAREA and coastal warnings, weather, distress relays, search and rescue) and FleetNET, with the priority and the area each is meant for. Encrypted messages are flagged and not decoded. AERO decodes the ACARS that ground stations send to aircraft on a P-channel; each message also shows in Flight Msgs, marked SATCOM. Needs an L-band patch antenna and an LNA.</div>
     </section>`;
   scope = attach(tunableScope('scope', 80, 70));
@@ -5335,14 +5346,14 @@ function refreshSatcom(): void {
   const st = q('#sc-stats');
   if (st) {
     const carrier = s && Number.isFinite(s.carrierHz) ? `CARRIER ${s.carrierHz >= 0 ? '+' : '−'}${Math.abs(s.carrierHz / 1000).toFixed(2)} kHz · ${s.lock > 0.5 ? 'LOCKED' : 'NOT LOCKED'}` : 'NO CARRIER YET';
-    const f = s?.egc, a = s?.aero;
+    const f = state.connected ? s?.egc : undefined, a = state.connected ? s?.aero : undefined;
     const utc = f && f.frameNo >= 0 ? ` · FRAME ${f.frameNo} (${new Date(f.frameNo * 8640).toISOString().slice(11, 19)} UTC)` : '';
-    st.textContent = egc ? `${carrier} · ${f?.frames ?? 0} FRAMES · ${f?.packets ?? 0} PACKETS${f?.badPackets ? ` · ${f.badPackets} BAD` : ''}${utc}`
+    st.textContent = !state.connected ? `${NO_DATA} · ${NO_DATA} FRAMES · ${NO_DATA} ${egc ? 'PACKETS' : 'SIGNAL UNITS'}` : egc ? `${carrier} · ${f?.frames ?? 0} FRAMES · ${f?.packets ?? 0} PACKETS${f?.badPackets ? ` · ${f.badPackets} BAD` : ''}${utc}`
       : `${carrier} · ${a?.frames ?? 0} FRAMES · ${a?.units ?? 0} SIGNAL UNITS${a?.badUnits ? ` · ${a.badUnits} BAD` : ''}${a && a.ges >= 0 ? ` · GES ${a.ges}` : ''}`;
   }
   if (!egc || paused.has('satcom')) return;
   const msgs = s?.messages ?? [];
-  const c = q('#count-satcom'); if (c) c.textContent = `${msgs.length} MESSAGE${msgs.length === 1 ? '' : 'S'}`;
+  const c = q('#count-satcom'); if (c) c.textContent = `${orDash(msgs.length)} MESSAGE${msgs.length === 1 && state.connected ? '' : 'S'}`;
   const el = q('#sc-msgs'); if (el) el.innerHTML = msgs.length ? msgs.map(scMsgHtml).join('') : emptyState('satcom');
   if (msgs.length) setLamp(`${msgs.length} MESSAGE${msgs.length === 1 ? '' : 'S'}`, 'ok');
   else if (s && s.lock > 0.5) setLamp('LOCKED', 'ok');
@@ -6343,7 +6354,7 @@ function renderAirband(view: HTMLElement): void {
     const ap = t.closest<HTMLElement>('[data-abap]'); if (ap) { airPickAirport(ap.dataset.abap ?? ''); return; }
     const md = t.closest<HTMLElement>('[data-abmode]'); if (md) {
       if (md.dataset.abmode === 'mix') { if (airUi.solo) airSolo(airUi.solo); return; }
-      if (!airUi.solo) { const r = airCurRows().filter(x => x.lastMs || x.open).sort((a, b) => Number(b.open) - Number(a.open) || b.lastMs - a.lastMs)[0] ?? airCurRows()[0]; if (r) airSolo(r.key); else setStatus('Airband: pick a channel to SOLO', false); }
+      if (!airUi.solo) { const r = airCurRows().filter(x => x.lastMs || x.open).sort((a, b) => Number(b.open) - Number(a.open) || b.lastMs - a.lastMs)[0] ?? airCurRows()[0]; if (r) airSolo(r.key); else setStatus('Airband: pick a channel to SOLO', state.connected); }
       return;
     }
     const mu = t.closest<HTMLElement>('[data-abmute]'); if (mu) { airMute(mu.dataset.abmute!); return; }
@@ -6547,7 +6558,7 @@ function milAtlasLoad(): void {
 }
 /** A band chip: toggles in or out; at least one stays picked. */
 function milSetBand(b: MilBand): void {
-  if (milWhy(b)) { setStatus(`${MIL_BAND_NAMES[b]}, ${milWhy(b)}`, true); return; }
+  if (milWhy(b)) { setStatus(`${MIL_BAND_NAMES[b]}, ${milWhy(b)}`, state.connected); return; }
   const next = { ...milUi.on, [b]: !milUi.on[b] };
   if (!MIL_BANDS.some(x => next[x] && !milWhy(x))) return;
   milUi.on = next; milSave(); milUi.paused = false; milApply(); refreshMilitary(true);
@@ -6620,7 +6631,7 @@ function refreshMilitary(force = false): void {
     set('ml-hftx', milTxHtml(milUi.snapHf, 'hf', milLabel, 'every HFGCS transmission heard is kept here with its time, frequency and length, a tap on PLAY plays it'));
   }
   if (aleOk) {
-    set('ml-alehead', esc(onHf ? aleHeadText(milUi.snapAle) : 'ALE is read while the span is on HF'));
+    set('ml-alehead', esc(!state.connected ? 'NO RADIO' : onHf ? aleHeadText(milUi.snapAle) : 'ALE is read while the span is on HF'));
     set('ml-ale', aleCallsHtml(milUi.snapAle, 'ALE calls heard anywhere in the HF span show here, who called whom, the frequency and the time'));
   }
   if (uhfOk) {
@@ -7534,7 +7545,7 @@ function renderFleet(view: HTMLElement): void {
       <div id="fl-onair" class="fl-onair" hidden></div>
       ${wide ? '' : `<nav class="fl-jump">${tabs.map(v => `<button data-flview="${v}"><span>${tabName(v)}</span><b></b></button>`).join('')}</nav>`}<div class="ctlrow fl-tabs">${wide ? segHtml(tabs.map(v => `<button data-flview="${v}">${tabName(v)}</button>`)) : ''}${wide ? '' : `<button id="fl-full" class="ib" title="full screen" aria-label="full screen">${fleetUi.full ? EXIT_SVG : FULL_SVG}</button>`}<button id="fl-export" class="ib" title="export the log (CSV) and the tables (JSON)" aria-label="export"><svg viewBox="0 0 24 24"><path d="M5 20h14v-2H5v2zm7-18-5.5 5.5 1.4 1.4L11 5.8V16h2V5.8l3.1 3.1 1.4-1.4L12 2z"/></svg></button>${pauseClearHtml('fleet')}</div>
       <div id="fl-stage" class="mt-stage fl-stage"><div id="fl-detail" class="mt-detail" hidden></div>${wide ? '' : `<div class="fl-sech" data-flsec="map">MAP</div><div class="fl-mapwrap">${mapHtml}</div>`}${wide ? '' : '<div class="fl-sech" data-flsec="tgs">TALKGROUPS</div>'}<div id="fl-tgs" class="fl-tgs"></div>${wide ? '' : '<div class="fl-sech" data-flsec="systems">SYSTEMS</div>'}<div id="fl-cards" class="fl-cards"></div>${wide ? '' : '<div class="fl-sech" data-flsec="calls">CALLS</div>'}<div id="fl-calls" class="fl-calls"></div>${wide ? '' : '<div class="fl-sech" data-flsec="grants">GRANTS</div>'}<div id="fl-grants" class="fl-grants"></div>${wide ? '' : '<div class="fl-sech" data-flsec="freqs">FREQUENCIES</div>'}<div id="fl-freqs" class="fl-freqs"></div></div>
-      <div id="fl-log"><div class="countrow"><span id="count-fleet" class="count">0 DECODED</span></div>${listHtml('fleet', 'watching for control channels…')}</div>
+      <div id="fl-log"><div class="countrow"><span id="count-fleet" class="count">${orDash(0)} DECODED</span></div>${listHtml('fleet', 'watching for control channels…')}</div>
       <div id="fl-recbox" hidden>${wide ? '' : '<div class="fl-sech" data-flsec="rec">RECORDED</div>'}<div id="fl-rec" class="fl-calls fl-rec"></div></div>
       <div class="note about">Trunked radio systems and their calls, receive only, for P25 Phase 1 (C4FM and CQPSK simulcast), P25 Phase 2, DMR, NXDN, TETRA and Motorola Type II (SmartNet, SmartZone). Every carrier in the span is found and the live ones decoded at once, and systems are named by what they send (WACN, system, RFSS, site, NAC; the DMR color code and network; the NXDN system and site; the TETRA network and cell; the CW ID callsign). Grants resolve to MHz through the channel tables on the air, and Phase 2 voice channels are marked TDMA. Each call granted jumps to the top while it is on the air, and its voice channel is followed when it is inside the span, with P25 voice frames and terminators and DMR voice bursts and their link control (talkgroup, unit, emergency, privacy). Encrypted means the call itself says so. Clear calls play through the app\'s own vocoders, and the last calls replay from memory; a receiver that cannot cover the call's channel goes to it and comes back. P25 Phase 2 TDMA calls play too, each timeslot its own call. The channel is descrambled with the system's WACN, system and NAC, and its MAC messages name the talkgroup, the unit and the encryption and end the call. The first call to bring audio is heard until it ends, and a priority talkgroup (then an emergency) takes over; calls fade in and out. ALL hears every system; LOCK stays on one system or site, from its card or a call, and keeps the band scan from moving on. Encryption is shown as the air states it, with the P25 algorithm and key from the encryption sync or the call header, the DMR privacy bit and header, the NXDN cipher type and the TETRA encryption flags; an encrypted call never plays. DMR logical channels are placed on their carriers by matching each grant to the voice that follows it. A call shows where its unit, or a unit in its talkgroup, last reported from, with the distance and direction from you; tap it to see it on the map. Mute, follow and priority are per talkgroup; a tap on a talkgroup tile follows it, so only it is heard, and ALL hears every talkgroup again. DMR unit positions are resolved against your own position (within about 300 km). ALL BANDS steps through the bands until it hears clear voice, then stays on that band and looks at the others only now and then, when nothing clear is playing. Tap bands to scan only those (tap again to drop one); ALL BANDS scans them all. ± RANGES adds your own low-to-high MHz ranges, scanned alongside the bands and pickable the same way, including inside the ham bands AUTO otherwise skips. 1 FREQ pins one frequency to one decoder (P25, P25 Phase 2, DMR, NXDN or TETRA) and holds there instead of scanning, for a channel that will not classify itself; AUTO goes back to the scan. Calls with no talkgroup and no audio fold into one line under the stack, like the encrypted ones. NXDN48 and NXDN96 are read on control, traffic and conventional channels. A Type-C control channel names its system and site, its grants are followed to their traffic channels, and each call's VCALL names the talkgroup or unit and says whether it is ciphered (scramble, DES or AES are encrypted and never play); conventional channels are their own systems by RAN, and Type-D repeaters by their site. A Motorola Type II control channel names its system and its own channel, each grant names the unit and talkgroup and is followed to its voice channel, and that voice is analog FM. NXDN carries no channel plan on the air, so channel numbers become frequencies as they are heard, from the control channel's own number and each grant matched to the voice that follows it. Clear NXDN voice plays through the same AMBE+2 vocoder as DMR, and the 9600 bps full-rate mode through the P25 one. TETRA (EN 300 392-2) is read from the cell's synchronization and broadcast bursts on, giving the network (MCC, MNC), the cell (location area, color code, main carrier) and what it offers, call set-up and transmission grants (group, unit, the carrier and timeslot of the call), releases, registrations and SDS text and status messages. TETRA speech is followed onto its timeslot and carrier and played through the app's own TETRA ACELP decoder, written from EN 300 395-2 and checked against the standard's test sequences. A TETRA call set up end-to-end encrypted is marked encrypted and never plays; a cell that encrypts its air interface (TEA) says so on its card, and its traffic is marked encrypted, not decoded. Tap anything for all it carried.</div>
     </section>`;
@@ -7680,14 +7691,14 @@ function fleetPick(sel: FleetSel): void {
 }
 const flPill = (text: string, tone: '' | 'ok' | 'red' | 'acc' = '') => `<span class="tr-pill ${tone}">${esc(text)}</span>`;
 function fleetHead(s: FleetSnap | null, now: number): string {
-  const sites = s ? s.systems.reduce((n, x) => n + x.sites.length, 0) : 0, units = s?.units.length ?? 0, live = s ? s.carriers.filter(c => c.hz > s.spanLo && c.hz < s.spanHi && now - c.lastMs < 4_000) : [];
+  const sites = s ? s.systems.reduce((n, x) => n + x.sites.length, 0) : 0, units = s?.units.length ?? 0, heardNow = s ? s.carriers.filter(c => c.hz > s.spanLo && c.hz < s.spanHi && now - c.lastMs < 4_000) : [];
   const w = fleetUi.windows[fleetUi.idx], c = s?.centerHz ?? w?.hz ?? 0, band = fleetBandAt(fleetBandList(), c, w?.band);
   const scan = !state.connected ? 'NO RADIO' : fleetUi.force ? `ONE FREQ · ${fleetForceLabel(fleetUi.force.proto)}` : fleetUi.visit ? `CHECKING POSITIONS · BACK IN ${Math.max(0, Math.ceil((fleetUi.visit.until - now) / 1000))} s` : fleetUi.lock ? 'LOCKED' : fleetUi.windows.length > 1 && fleetUi.paused ? `PAUSED · ${fleetUi.idx + 1}/${fleetUi.windows.length}` : fleetUi.windows.length > 1 ? (fleetAuto?.mode === 'hold' ? `${fleetUi.band === 'AUTO' ? 'ALL BANDS' : 'PICKED BANDS'} · HOLDING WHERE THE VOICE IS` : fleetAuto?.mode === 'survey' ? `${fleetUi.band === 'AUTO' ? 'ALL BANDS' : 'PICKED BANDS'} · FIRST PASS · ${fleetUi.idx + 1}/${fleetUi.windows.length} · NEXT ${Math.max(0, Math.ceil((fleetUi.dwellEnd - now) / 1000))} s` : fleetAuto?.mode === 'look' ? `LOOKING AROUND · BACK IN ${Math.max(0, Math.ceil((fleetUi.dwellEnd - now) / 1000))} s` : `${fleetUi.band === 'AUTO' ? 'ALL BANDS' : 'PICKED BANDS'} · ${fleetUi.idx + 1}/${fleetUi.windows.length} · ${fleetUi.found ? 'STAYING' : 'NEXT'} ${Math.max(0, Math.ceil((fleetUi.dwellEnd - now) / 1000))} s`) : 'HOLDING';
-  const span = s ? `${fleetMhz(s.spanLo, 3)}–${fleetMhz(s.spanHi, 3)} MHz` : '';
-  const tile = (n: number | string, l: string) => `<span><b>${n}</b><small>${l}</small></span>`;
+  const span = !s ? '' : state.connected ? `${fleetMhz(s.spanLo, 3)}–${fleetMhz(s.spanHi, 3)} MHz` : `${NO_DATA} MHz`;
+  const tile = (n: number | string, l: string) => `<span><b>${orDash(n)}</b><small>${l}</small></span>`;
   const onAir = s?.calls.filter(c => c.onAir && c.kind === 'call' && !c.outside).length ?? 0;
-  return `<div class="fl-watch"><b>${esc(band ? band[1] + ' MHz' : '')}</b><small>${span}${s ? ` · ${live.length} carriers · ${s.slots} decoding` : ''}</small><em class="${fleetUi.found ? 'on' : ''}">${scan}</em>${fleetUi.windows.length > 1 && !fleetUi.lock && !fleetUi.visit ? `<span class="fl-step"><button class="chip" data-flstep="-1" title="previous window, and stay there">‹</button><button class="chip ${fleetUi.paused ? 'on' : ''}" data-flstep="0" title="${fleetUi.paused ? 'resume the scan' : 'pause the scan here'}">${fleetUi.paused ? '▶' : '❚❚'}</button><button class="chip" data-flstep="1" title="next window, and stay there">›</button></span>` : ''}</div>`
-    + `<div class="fl-count">${tile(s?.systems.length ?? 0, 'SYSTEMS')}${tile(sites, 'SITES')}${tile(units, 'UNITS')}<span class="${onAir ? 'air' : ''}"><b>${onAir}</b><small>ON AIR</small></span>${tile(s?.perMin ?? 0, 'GRANTS/<wbr>MIN')}${tile(s?.blocks ?? 0, 'BLOCKS')}</div>`;
+  return `<div class="fl-watch"><b>${esc(band ? band[1] + ' MHz' : '')}</b><small>${span}${s ? ` · ${orDash(heardNow.length)} carriers · ${orDash(s.slots)} decoding` : ''}</small><em class="${fleetUi.found ? 'on' : ''}">${scan}</em>${fleetUi.windows.length > 1 && !fleetUi.lock && !fleetUi.visit ? `<span class="fl-step"><button class="chip" data-flstep="-1" title="previous window, and stay there">‹</button><button class="chip ${fleetUi.paused ? 'on' : ''}" data-flstep="0" title="${fleetUi.paused ? 'resume the scan' : 'pause the scan here'}">${fleetUi.paused ? '▶' : '❚❚'}</button><button class="chip" data-flstep="1" title="next window, and stay there">›</button></span>` : ''}</div>`
+    + `<div class="fl-count">${tile(s?.systems.length ?? 0, 'SYSTEMS')}${tile(sites, 'SITES')}${tile(units, 'UNITS')}<span class="${onAir && state.connected ? 'air' : ''}"><b>${orDash(onAir)}</b><small>ON AIR</small></span>${tile(s?.perMin ?? 0, 'GRANTS/<wbr>MIN')}${tile(s?.blocks ?? 0, 'BLOCKS')}</div>`;
 }
 function fleetIdenRows(idens: FleetIden[]): string {
   if (!idens.length) return '<div class="fl-dim">no channel table heard yet</div>';
@@ -9026,7 +9037,7 @@ function renderHd(view: HTMLElement): void {
       <div class="ctlrow">${segHtml(tabs.map(v => `<button data-hdview="${v}">${v === 'now' ? 'NOW' : v.toUpperCase()}</button>`))}</div>
       <div id="hd-detail" class="mt-detail hd-detail" hidden></div>
       <div id="hd-stage" class="hd-stage">${wide ? '' : `<div id="hd-hero" class="hd-hero"></div>${mapHtml}`}<div id="hd-stations" class="hd-stations"></div><div id="hd-data" class="hd-data"></div></div>
-      <div id="hd-log"><div class="countrow"><span id="count-hd" class="count">0 DECODED</span></div>${listHtml('hd', 'listening for HD Radio…')}</div>
+      <div id="hd-log"><div class="countrow"><span id="count-hd" class="count">${orDash(0)} DECODED</span></div>${listHtml('hd', 'listening for HD Radio…')}</div>
       <div class="note about">HD Radio (NRSC-5) on hybrid FM stations, receive only. Layer 1 is decoded here from the standard: the station's name, ID, location, slogan and message (SIS, majority-voted: its checksum does not verify yet), each program's title, artist and album (PSD), and the data services: album art, station logos, traffic map tiles and weather radar placed on the map, every file shown in DATA. The digital audio of every program is decoded: HD1 plays the station's analog FM until its digital audio is ready, or when it drops out; the other programs are silent until then. The large-object and service-directory formats are derived from our recordings. AUTO first finds the stations across the band, then visits the strong ones from the bottom up and stays on each until it fills in. At the top it looks again.</div>
     </section>`;
   scope = attach(tunableScope('scope', 80, 70));
@@ -9114,12 +9125,12 @@ function hdHead(m: HdSnapMsg | null, now: number): string {
   const scan = hdUi.auto && state.connected && !s.held ? (s.phase === 'rest' ? 'AUTO · NO HD HEARD · LOOKING AGAIN SOON' : s.phase !== 'dwell' ? `AUTO · FINDING STATIONS ${hdMhz(HD_BAND_LO)}–${Math.round(HD_BAND_HI / 1e6)}` : `AUTO · ${s.locked ? 'FILLING IN' : 'CHECKING'} ${Math.max(0, Math.ceil((s.until - now) / 1000))} s · ${s.queue.length} NEXT`) : '';
   const tile = (n: number | string, l: string) => `<span><b>${n}</b><small>${l}</small></span>`;
   const progs = st ? st.programs.filter(p => p.lastMs).length : rec?.programs.length ?? 0;
-  return `<div class="hd-watch"><b>${hdMhz(state.freq)} MHz</b>${call ? `<strong>${esc(call)}</strong>` : ''}<small>${esc(sis?.slogan || rec?.slogan || (st?.frames ? '' : 'no digital data yet'))}</small><em class="${tone}">${lock}</em></div>`
+  return `<div class="hd-watch"><b>${hdMhz(state.freq)} MHz</b>${call ? `<strong>${esc(call)}</strong>` : ''}<small>${esc(sis?.slogan || rec?.slogan || (!state.connected ? NO_DATA : st?.frames ? '' : 'no digital data yet'))}</small><em class="${tone}">${lock}</em></div>`
     + (sis?.alert ? `<div class="hd-alert" role="alert"><em>EMERGENCY ALERT</em><span>${esc(sis.alert.text || 'no text')}</span><small>${esc(hdAlertMeta(sis.alert))}</small></div>` : '')
     + (sis?.message ? `<div class="hd-ticker${sis.messagePriority ? ' prio' : ''}">${sis.messagePriority ? '<em>PRIORITY</em>' : ''}<span><i>${esc(sis.message)}</i></span></div>` : '')
     + (scan ? `<div class="hd-scan">${scan}</div>` : '')
     + (hdUi.stationsUnsaved || hdUi.logosUnsaved ? `<div class="note warn">${hdUi.stationsUnsaved ? 'Stations' : 'Station logos'} could not be saved on this device: its storage is full or blocked.</div>` : '')
-    + `<div class="hd-count">${tile(progs, 'PROGRAMS')}${tile(hdUi.stations.size, 'STATIONS')}${tile(hdObjects().length, 'OBJECTS')}${tile(st?.frames ?? 0, 'FRAMES')}${tile(st && st.frames ? (st.ber * 100).toFixed(2) + '%' : '-', 'RAW BER')}</div>`;
+    + `<div class="hd-count">${tile(progs, 'PROGRAMS')}${tile(hdUi.stations.size, 'STATIONS')}${tile(orDash(hdObjects().length), 'OBJECTS')}${tile(orDash(st?.frames ?? 0), 'FRAMES')}${tile(st && st.frames && state.connected ? (st.ber * 100).toFixed(2) + '%' : NO_DATA, 'RAW BER')}</div>`;
 }
 /** The station's transmitter as sent: a place on the map, or why it is not one. */
 function hdLocText(s: SisSummary): string {
@@ -9181,8 +9192,9 @@ function hdFrames(st: StationSnap): string {
     + `<div class="hd-kv"><span>LAST FRAME <b>BER ${(last.ber * 100).toFixed(2)}% · FCS ${last.fcsGood} good${last.fcsBad ? ` · ${last.fcsBad} failed` : ''}</b></span><span>FRAMES <b>${st.framesGood} of ${st.frames} with a clean PCI</b></span></div>`;
 }
 function hdSideband(label: string, snr: number | null, det: number | null, ref: number | null): string {
+  if (!state.connected) snr = det = null;
   const v = snr === null || snr < -50 ? 0 : Math.max(0, Math.min(1, snr / 25));
-  return `<div class="hd-sb"><b>${label}</b><span class="hd-bar"><i style="width:${(100 * v).toFixed(0)}%"></i></span><small>${snr === null || snr < -50 ? '-' : `${snr.toFixed(1)} dB SNR`}${det !== null && ref !== null ? ` · ${(det - ref).toFixed(0)} dB over noise` : ''}</small></div>`;
+  return `<div class="hd-sb"><b>${label}</b><span class="hd-bar"><i style="width:${(100 * v).toFixed(0)}%"></i></span><small>${snr === null || snr < -50 ? NO_DATA : `${snr.toFixed(1)} dB SNR`}${det !== null && ref !== null ? ` · ${(det - ref).toFixed(0)} dB over noise` : ''}</small></div>`;
 }
 function hdHero(m: HdSnapMsg | null, now: number): string {
   const st = hdMine(m) ? m.station : null, rec = hdUi.stations.get(hdKey(state.freq));
@@ -9194,12 +9206,12 @@ function hdHero(m: HdSnapMsg | null, now: number): string {
   const artHtml = art ? `<img src="${art.url}" alt="${art.kind === 'art' ? 'album art' : 'station logo'}" class="${art.kind}">` : `<div class="hd-ph"><span>${glyph('hd', 'currentColor', 54)}</span><b>${esc(call)}</b></div>`;
   const recProg = rec?.programs.find(p => p.n === n), type = sel?.typeName || recProg?.typeName || '';
   const title = sel?.title || '', artist = sel?.artist || '';
-  const waiting = !st?.frames ? (hdLock(m, now)[0] === 'ANALOG ONLY' ? 'No digital sidebands on this station: the analog audio plays' : 'Waiting for the digital side') : 'Waiting for this program\'s song data';
+  const waiting = !state.connected ? 'No radio' : !st?.frames ? (hdLock(m, now)[0] === 'ANALOG ONLY' ? 'No digital sidebands on this station: the analog audio plays' : 'Waiting for the digital side') : 'Waiting for this program\'s song data';
   const [aText, aTone] = sel ? hdAudioText(m, n) : ['ANALOG FM', '' as const];
-  const bars = hdBars(st);
-  const q = `<span class="hd-q" title="signal quality from the raw bit error rate"><span class="hd-qb">${[1, 2, 3, 4, 5].map(k => `<i class="${k <= bars ? 'on' : ''}"></i>`).join('')}</span><small>${st?.frames ? `BER ${(st.ber * 100).toFixed(2)}%` : 'NO DIGITAL'}</small></span>`;
+  const bars = state.connected ? hdBars(st) : 0;
+  const q = `<span class="hd-q" title="signal quality from the raw bit error rate"><span class="hd-qb">${[1, 2, 3, 4, 5].map(k => `<i class="${k <= bars ? 'on' : ''}"></i>`).join('')}</span><small>${!state.connected ? NO_DATA : st?.frames ? `BER ${(st.ber * 100).toFixed(2)}%` : 'NO DIGITAL'}</small></span>`;
   const surround = hdSurroundAvail() ? `<button data-hdsurround class="tog hd-51 ${hdUi.surround ? 'on' : ''}">5.1 SURROUND</button>` : '';
-  const [l, r] = hdUi.vuLv;
+  const [l, r] = state.connected ? hdUi.vuLv : [0, 0];
   const vu = `<div class="hd-vu" data-hdvu style="--l:${l.toFixed(0)}%;--r:${r.toFixed(0)}%"><small>L</small><span><i class="l"></i></span><small>R</small><span><i class="r"></i></span></div>`;
   const tiles = progs.length ? `<div class="hd-progs">${progs.map(p => {
     const a = hdArt(p, state.freq), live = p.lastMs && now - p.lastMs < 10_000, on = p.n === sel?.n;
@@ -9586,9 +9598,9 @@ function cellHead(s: CellSnap | null, now: number): string {
   const status = !state.connected ? 'NO RADIO' : sc.phase === 'stay' ? `STAYING · ${cellMhz(sc.stayHz)} MHz` : sc.phase === 'survey' ? `${cellUi.band === 'AUTO' ? 'AUTO · ' : ''}SWEEP ${Math.min(sc.wi + 1, sc.windows.length)}/${sc.windows.length}`
     : `${cellUi.band === 'AUTO' ? 'AUTO · ' : ''}CARRIER ${sc.ci + 1}/${sc.cands.length} · ${sc.phase === 'dwell' ? 'READING' : 'LOOKING'} ${Math.max(0, Math.ceil((sc.until - now) / 1000))} s`;
   const here = cells.filter(c => c.hz === state.freq && now - c.lastMs < 10_000), nrHere = nr.filter(c => Math.abs(c.hz - state.freq) < state.rate / 2 && now - c.lastMs < 10_000);
-  const tile = (n: number | string, l: string, cls = '') => `<span class="${cls}"><b>${n}</b><small>${l}</small></span>`;
+  const tile = (n: number | string, l: string, cls = '') => `<span class="${cls}"><b>${orDash(n)}</b><small>${l}</small></span>`;
   const banner = cellUi.banner && cellUi.view !== 'alerts' && !CELL_WIDE.matches ? `<button class="cl-banner" data-cldo="alerts">${esc(cellUi.banner)} · VIEW</button>` : '';
-  return banner + `<div class="cl-watch"><b>${band ? esc(band.label) + ' · ' : ''}${cellMhz(state.freq)} MHz</b><small>${here.length ? here.map(c => `PCI ${c.pci}`).join(' · ') : s?.lte ? 'LTE heard, reading the MIB' : 'no LTE cell on this center'}${nrHere.length ? ` · 5G ${nrHere.map(c => `n${c.band} PCI ${c.pci}`).join(', ')}` : ''}${s?.cpuMs ? ` · ${s.cpuMs} ms per block` : ''}</small><em class="${sc.phase === 'dwell' || sc.phase === 'stay' ? 'on' : ''}">${status}</em></div>`
+  return banner + `<div class="cl-watch"><b>${band ? esc(band.label) + ' · ' : ''}${cellMhz(state.freq)} MHz</b><small>${here.length ? here.map(c => `PCI ${c.pci}`).join(' · ') : s?.lte ? 'LTE heard, reading the MIB' : state.connected ? 'no LTE cell on this center' : NO_DATA}${nrHere.length ? ` · 5G ${nrHere.map(c => `n${c.band} PCI ${c.pci}`).join(', ')}` : ''}${s?.cpuMs ? ` · ${s.cpuMs} ms per block` : ''}</small><em class="${sc.phase === 'dwell' || sc.phase === 'stay' ? 'on' : ''}">${status}</em></div>`
     + `<div class="cl-cap ${tone}">${esc(cap)}</div>`
     + `<div class="cl-count">${tile(alerts, 'ALERTS', alerts ? 'al' : '')}${tile(cells.length, 'CELLS')}${tile(nr.length, '5G CELLS')}${tile(carriers, 'CARRIERS')}${tile(sibs, 'SIBS')}${tile(s?.tbOk ?? 0, 'BLOCKS')}</div>`;
 }
@@ -9984,7 +9996,7 @@ function renderAtsc(view: HTMLElement): void {
       <div class="ctlrow">${segHtml(tabs.map(v => `<button data-atview="${v}">${v.toUpperCase()}</button>`))}<button id="at-export" class="ib" title="export the log (CSV) and the tables (JSON)" aria-label="export"><svg viewBox="0 0 24 24"><path d="M5 20h14v-2H5v2zm7-18-5.5 5.5 1.4 1.4L11 5.8V16h2V5.8l3.1 3.1 1.4-1.4L12 2z"/></svg></button>${pauseClearHtml('atsc')}</div>
       ${wide ? '<div id="at-detail" class="mt-detail at-dock" hidden></div>' : ''}
       <div id="at-stage" class="mt-stage at-stage">${wide ? '' : '<div id="at-wall" class="at-wall"></div>'}<div id="at-signal" class="at-signal"></div><div id="at-guide" class="at-guide"></div>${wide ? '' : '<div id="at-detail" class="mt-detail" hidden></div>'}</div>
-      <div id="at-log"><div class="countrow"><span id="count-atsc" class="count">0 DECODED</span></div>${listHtml('atsc', 'looking for stations…')}</div>
+      <div id="at-log"><div class="countrow"><span id="count-atsc" class="count">${orDash(0)} DECODED</span></div>${listHtml('atsc', 'looking for stations…')}</div>
       <div class="note about">Over-the-air digital TV (ATSC 1.0), receive only. Stations are found by their pilot, 309 kHz above the bottom of each 6 MHz channel. With a HackRF the whole channel is sampled at 8 MS/s and decoded in bursts through the 8VSB equalizer and trellis decoder, Reed-Solomon, the transport stream and PSIP (the channel list, the program guide, the station clock), with a picture from each subchannel's MPEG-2 video. The CPU decodes what it can and skips the rest. The tables and pictures repeat, so every view still fills in, and the share decoded is shown. AUTO steps through VHF 2–13 and UHF 14–36 and stays on each station until its channels, pictures and guide are in. Everything heard is kept. Tap a subchannel for its guide, its streams and the raw tables.</div>
     </section>`;
   scope = attach(tunableScope('scope', 80, 70));
@@ -10025,10 +10037,10 @@ function atscHead(s: AtscSnap | null): string {
   const subs = s ? s.stations.reduce((n, x) => n + x.subs.length, 0) : 0, onAir = s ? s.stations.reduce((n, x) => n + x.subs.filter(y => y.now).length, 0) : 0;
   const pics = s ? s.stations.reduce((n, x) => n + x.subs.filter(y => atscUi.stills.has(y.key)).length, 0) : 0;
   const tile = (n: number | string, l: string) => `<span><b>${n}</b><small>${l}</small></span>`;
-  const dec = s && s.capability === 'decode' ? `${s.decodedPct.toFixed(0)}%` : '-';
+  const dec = s && s.capability === 'decode' && state.connected ? `${s.decodedPct.toFixed(0)}%` : NO_DATA;
   return `<div class="at-cap ${tone}">${esc(cap)}</div>`
-    + `<div class="at-watch"><b>CH ${ch}${ch ? ` · ${atscMhz(centerOf(ch))} MHz` : ''}</b><small>${h && h.pilotOk ? `${h.tsid >= 0 ? `TSID 0x${h.tsid.toString(16).toUpperCase().padStart(4, '0')} · ` : ''}pilot ${atscSigned(h.pilotDb)} dB · channel ${atscSigned(h.topDb)} dB over the floor${h.sync ? ' · segment sync' : ''}${Number.isFinite(h.snrDb) ? ` · SNR ${h.snrDb.toFixed(1)} dB` : ''}` : h && Number.isFinite(h.topDb) ? `no 8VSB pilot · channel ${atscSigned(h.topDb)} dB over the floor` : 'no 8VSB pilot yet'}${s && s.capability === 'decode' ? ` · ${s.workers || 1} decoder${(s.workers || 1) === 1 ? '' : 's'}` : ''}</small><em class="${h && (h.pilotOk || h.sync) ? 'on' : ''}">${esc(status)}</em></div>`
-    + `<div class="at-count">${tile(s?.stations.length ?? 0, 'STATIONS')}${tile(subs, 'CHANNELS')}${tile(onAir, 'ON NOW')}${tile(pics, 'PICTURES')}${tile(dec, 'DECODED')}</div>`;
+    + `<div class="at-watch"><b>CH ${ch}${ch ? ` · ${atscMhz(centerOf(ch))} MHz` : ''}</b><small>${h && h.pilotOk ? `${h.tsid >= 0 ? `TSID 0x${h.tsid.toString(16).toUpperCase().padStart(4, '0')} · ` : ''}pilot ${atscSigned(h.pilotDb)} dB · channel ${atscSigned(h.topDb)} dB over the floor${h.sync ? ' · segment sync' : ''}${Number.isFinite(h.snrDb) ? ` · SNR ${h.snrDb.toFixed(1)} dB` : ''}` : h && Number.isFinite(h.topDb) ? `no 8VSB pilot · channel ${atscSigned(h.topDb)} dB over the floor` : state.connected ? 'no 8VSB pilot yet' : NO_DATA}${s && s.capability === 'decode' ? ` · ${s.workers || 1} decoder${(s.workers || 1) === 1 ? '' : 's'}` : ''}</small><em class="${h && (h.pilotOk || h.sync) ? 'on' : ''}">${esc(status)}</em></div>`
+    + `<div class="at-count">${tile(s?.stations.length ?? 0, 'STATIONS')}${tile(subs, 'CHANNELS')}${tile(orDash(onAir), 'ON NOW')}${tile(pics, 'PICTURES')}${tile(dec, 'DECODED')}</div>`;
 }
 function atscStillHtml(x: AtscSub, live: boolean): string {
   const r = atscUi.stills.get(x.key);
@@ -11048,9 +11060,9 @@ function loraTiles(nodes: LoraNodeRow[], msgs: LoraEventRow[], now: number): str
   const msgSub = msgs.length ? `last ${loraAgo(msgs[0].ms, now)} ago` : 'none yet';
   // channel use as the Meshtastic nodes heard in the last half hour report it
   const use = nodes.filter(n => n.proto === 'Meshtastic' && now - n.lastMs < 1_800_000).map(n => parseFloat(loraField(n, 'CHANNEL USE'))).filter(x => Number.isFinite(x));
-  const busy = use.length ? `${Math.round(use.reduce((a, b) => a + b, 0) / use.length)}%` : '-';
+  const busy = use.length && state.connected ? `${Math.round(use.reduce((a, b) => a + b, 0) / use.length)}%` : NO_DATA;
   const home = state.home ?? lastKnownPos();
-  let far = '-', farSub = home ? 'no positions yet' : '<button class="lr-geo" data-lrgeo>USE MY LOCATION</button>';
+  let far = NO_DATA, farSub = home ? 'no positions yet' : '<button class="lr-geo" data-lrgeo>USE MY LOCATION</button>';
   if (home) {
     let best: LoraNodeRow | null = null, km = -1;
     for (const n of nodes) if (n.lat !== null && n.lon !== null) { const d = distKm(home, { lat: n.lat, lon: n.lon }); if (d > km) { km = d; best = n; } }
@@ -11188,8 +11200,8 @@ function refreshLora(force = false): void {
     lost ? ['FRAMES LOST TO GAPS', `${snap!.torn} frame${snap!.torn === 1 ? '' : 's'} so far had samples missing: the radio's USB stream dropped some, or the decoder fell behind and skipped ahead. A busy computer or another device on the same USB hub causes it.`] : null,
     loraUi.note ? [loraUi.note.toUpperCase(), 'the radio lost samples at the wider rate, so the span was made narrower'] : null].filter((x): x is string[] => x !== null);
   const lo = (state.freq - state.rate / 2) / 1e6, hi = (state.freq + state.rate / 2) / 1e6;
-  if (ch) ch.innerHTML = `<span class="lr-span">${lo.toFixed(1)}–${hi.toFixed(1)} MHz</span><span class="lr-heard">${heard.length ? 'HEARD ON ' + heard.map(c => { const hot = now - lastFrame(c) < 5000; return `<b class="${hot ? 'hot' : ''}" title="${esc(c.name)} · ${(c.hz / 1e6).toFixed(4)} MHz">${hot ? '<i></i>' : ''}${esc(short(c.name))} ${c.frames}</b>`; }).join(' · ') : (() => { const last = loraHist.nodes.reduce((m, n) => Math.max(m, n.lastMs), 0); return last ? `LISTENING · LAST FRAME ${loraAgo(last, now).toUpperCase()} AGO` : 'LISTENING · NOTHING DECODED YET'; })()}</span>`
-    + (snap ? `<span class="lr-bf" title="LoRa bursts the scanner caught, and the frames it decoded from them">${snap.bursts} BURSTS · ${snap.frames} FRAMES</span>` : '')
+  if (ch) ch.innerHTML = `<span class="lr-span">${lo.toFixed(1)}–${hi.toFixed(1)} MHz</span><span class="lr-heard">${!state.connected ? 'NO RADIO' : heard.length ? 'HEARD ON ' + heard.map(c => { const hot = now - lastFrame(c) < 5000; return `<b class="${hot ? 'hot' : ''}" title="${esc(c.name)} · ${(c.hz / 1e6).toFixed(4)} MHz">${hot ? '<i></i>' : ''}${esc(short(c.name))} ${c.frames}</b>`; }).join(' · ') : (() => { const last = loraHist.nodes.reduce((m, n) => Math.max(m, n.lastMs), 0); return last ? `LISTENING · LAST FRAME ${loraAgo(last, now).toUpperCase()} AGO` : 'LISTENING · NOTHING DECODED YET'; })()}</span>`
+    + (snap ? `<span class="lr-bf" title="LoRa bursts the scanner caught, and the frames it decoded from them">${orDash(snap.bursts)} BURSTS · ${orDash(snap.frames)} FRAMES</span>` : '')
     + trouble.map(([label, why]) => `<span class="warn" title="${esc(why)}">${esc(label)}</span>`).join('')
     + (watched.length ? `<button class="lr-watch" data-lrwatch title="every channel being listened to">WATCHING ${watched.length}</button>` : '');
   scope?.setSignals(loraScopeLabels());
@@ -11856,7 +11868,7 @@ function refreshUat(force = false): void {
   if (sum) {
     const mins = d.firstAt ? Math.max(1, (now - d.firstAt) / 60000) : 1;
     const towers = [...d.towers.values()].filter(t => now - t.at < 120_000).length;
-    sum.innerHTML = d.up || d.down
+    sum.innerHTML = !state.connected ? `<div class="muted">${NO_DATA}</div>` : d.up || d.down
       ? `<div>${towers} TOWER${towers === 1 ? '' : 'S'} · ${Math.round(d.up / mins)} UPLINKS/MIN · ${d.metars.size} AIRPORTS · ${d.planes.size} AIRCRAFT${d.radarTime ? ` · RADAR ${d.radarTime}` : ''}</div>`
       : `<div class="muted">listening on 978 MHz for FIS-B towers and aircraft</div>`;
   }
@@ -11958,7 +11970,7 @@ function renderAdsb(view: HTMLElement): void {
   view.innerHTML = `
     <section class="${visCls('adsb')}">${readoutHtml()}<div id="scope" class="panel short"></div></section>
     <section class="controls">
-      ${geoHeadHtml('adsb', `✈ ${state.frames} FRAMES · ${state.aircraft.length} AIRCRAFT`, ['map', 'list', 'journal'])}
+      ${geoHeadHtml('adsb', `✈ ${orDash(state.frames)} FRAMES · ${orDash(state.aircraft.length)} AIRCRAFT`, ['map', 'list', 'journal'])}
       <div id="adsb-banner" class="acbanner" hidden></div>
       <div id="adsb-card" class="accard" hidden></div>
       <div id="adsb-map" class="panel map"></div>
@@ -11979,7 +11991,7 @@ function renderAis(view: HTMLElement): void {
   view.innerHTML = `
     <section class="visual">${readoutHtml()}<div id="scope" class="panel short"></div></section>
     <section class="controls">
-      ${geoHeadHtml('ais', '⚓ 0 PACKETS · 0 VESSELS', ['map', 'list', 'log'])}
+      ${geoHeadHtml('ais', `⚓ ${orDash(0)} PACKETS · ${orDash(0)} VESSELS`, ['map', 'list', 'log'])}
       <div id="ais-card" class="accard" hidden></div>
       <div id="ais-map" class="panel map"></div>
       <div id="ais-list" class="panel list"></div>
@@ -12823,6 +12835,16 @@ function togglePause(id: string): void {
 }
 function refreshPauseChips(): void { qa<HTMLButtonElement>('[id^="pause-"]').forEach(b => { const on = paused.has(b.id.slice(6)); b.classList.toggle('on', on); b.innerHTML = pauseInner(on); b.setAttribute('aria-label', on ? 'resume' : 'pause'); }); }
 /** The whole screen for one list, drawn again from what is held in memory. */
+/** After the radio comes or goes: repaint the open app so its readouts switch between live values and dashes at once. */
+function redrawLive(): void {
+  const id = state.app; if (!id) return;
+  if (!state.connected) setMeter(0, q('#capl')?.textContent ?? '');
+  refreshSquelch();
+  if (id === 'ham' || id === 'sat') refreshHamMeter();
+  if (id === 'pager' && state.pagerMulti) drawHunt();
+  if (id === 'prowl') refreshProwl();
+  redraw(id);
+}
 function redraw(id: string): void {
   switch (id) {
     case 'ais': refreshAis(); break;
@@ -12889,11 +12911,11 @@ const OWN_LAMP = new Set(['btle', 'wlan', 'acars', 'vdl2', 'hfdl', 'ert', 'satco
 /** Apps whose own refresh writes the caption (Repeaters and CB Radio count transmissions, HD Radio shows the song). */
 const OWN_CAPTION = new Set(['hamplus', 'cb', 'airband', 'military', 'gmrs', 'hd']);
 function refreshList(id: string): void {
-  const c = q(`#count-${id}`); if (c) c.textContent = `${counts[id] ?? 0} DECODED`;
+  const c = q(`#count-${id}`); if (c) c.textContent = `${orDash(counts[id] ?? 0)} DECODED`;
   if (id === state.app) {
     const n = counts[id] ?? 0;
-    if (!OWN_LAMP.has(id)) { if (n > 0) setLamp(`${n} DECODED`, 'ok'); else setLamp(state.connected ? 'LISTENING' : 'NO RADIO', state.connected ? 'amber' : '', state.connected); }
-    const r = q('#capr'); if (r && !OWN_CAPTION.has(id)) r.textContent = n > 0 ? `${n} decoded` : 'nothing decoded yet';
+    if (!OWN_LAMP.has(id)) { if (!state.connected) setLamp('NO RADIO'); else if (n > 0) setLamp(`${n} DECODED`, 'ok'); else setLamp('LISTENING', 'amber', true); }
+    const r = q('#capr'); if (r && !OWN_CAPTION.has(id)) r.textContent = n > 0 ? `${orDash(n)} decoded` : 'nothing decoded yet';
   }
   const el = q(`#list-${id}`); if (!el || paused.has(id)) return;
   // a log behind another view (cards, map) is not rebuilt: it is looked at again shortly and drawn once it shows
@@ -12961,7 +12983,7 @@ function logLineHtml(l: string, n: number): string {
 const shipHeading = (v: Vessel) => v.navStatus !== 5 && (v.hdg !== undefined || (v.sog ?? 0) > 0.3) ? v.hdg ?? v.cog : undefined;
 function refreshAis(): void {
   if (state.app !== 'ais') return;
-  const c = q('#ais-count'); if (c) c.textContent = `⚓ ${counts['ais'] ?? 0} PACKETS · ${state.aisTable.length} VESSELS`;
+  const c = q('#ais-count'); if (c) c.textContent = `⚓ ${orDash(counts['ais'] ?? 0)} PACKETS · ${orDash(state.aisTable.length)} VESSELS`;
   qa('[data-aisview]').forEach(b => b.classList.toggle('on', b.dataset.aisview === state.aisView));
   const list = q('#ais-list'), mapEl = q('#ais-map'), logEl = q('#ais-log'); if (!list || !mapEl || !logEl) return;
   list.hidden = state.aisView !== 'list'; mapEl.hidden = state.aisView !== 'map'; logEl.hidden = state.aisView !== 'log';
@@ -13252,7 +13274,7 @@ function acRowFill(row: HTMLElement, a: Aircraft): void {
   row.classList.toggle('nopos', a.lat === undefined);
 }
 function refreshAdsb(): void {
-  const c = q('#adsb-count'); if (c) c.textContent = `✈ ${state.frames} FRAMES · ${state.aircraft.length} AIRCRAFT`;
+  const c = q('#adsb-count'); if (c) c.textContent = `✈ ${orDash(state.frames)} FRAMES · ${orDash(state.aircraft.length)} AIRCRAFT`;
   qa('[data-adsbview]').forEach(b => b.classList.toggle('on', b.dataset.adsbview === state.adsbView));
   const el = q('#adsb-list'), mapEl = q('#adsb-map'), jr = q('#adsb-journal'); if (!el || !mapEl) return;
   el.hidden = !adsbFull && state.adsbView !== 'list'; mapEl.hidden = !adsbFull && state.adsbView !== 'map';
@@ -13532,6 +13554,7 @@ function ensureWorker(): Worker {
     (window as unknown as { mmFeed: (m: unknown) => void }).mmFeed = (m) => worker!.onmessage!({ data: m } as MessageEvent);   // support hook: inject a worker message
     (window as unknown as { mmWorker: (m: unknown) => void }).mmWorker = (m) => worker!.postMessage(m);                             // support hook: send the worker a message
     (window as unknown as { mmTune: (hz: number) => void }).mmTune = (hz) => tune(hz);                                               // support hook: tune the radio
+    (window as unknown as { mmRadio: (on: boolean) => void }).mmRadio = (on) => setStatus(on ? 'test feed' : 'disconnected', on);    // support hook: show readouts as with or without a radio
   }
   worker.onmessage = (e: MessageEvent) => {
     const m = e.data;
