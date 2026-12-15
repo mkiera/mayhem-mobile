@@ -3482,6 +3482,8 @@ async function openMic(gen: number): Promise<boolean> {
 function releaseMic(): void {
   micGen++; micOpening = null;
   micStream?.getTracks().forEach(t => t.stop()); micStream = null;
+  // the worklet's port still delivers blocks queued before the release, and micRing is gone
+  if (micNode) micNode.port.onmessage = null;
   micNode?.disconnect(); micNode = null; micRing = null; micR = micW = 0;
 }
 const micReader = { read: () => { if (!micRing || micR === micW) return 0; const v = micRing[micR]; micR = (micR + 1) % micRing.length; return v; } };
@@ -3501,6 +3503,7 @@ function pttStart(freqHz?: number, toneHz?: number, button?: HTMLElement): void 
     micR = micW;                                             // drop whatever buffered while idle
     const f = freqHz ?? (h.rev ? h.freq : (repeaterInput(h.freq) ?? h.freq));   // talk on the repeater input when listening to an output
     const tone = toneHz ?? h.ptt.tone;
+    if (!tx.active) tx.onStatus = txStatus;
     if (!tx.fmVoice(f, h.ptt.dev, tone, micReader)) return false;
     h.ptt.on = true; pttButton = button ?? q('#ptt'); if (pttButton) { pttButton.classList.add('on'); pttButton.textContent = `TX ${(f / 1e6).toFixed(4)}${tone ? ` · ${tone.toFixed(1)} Hz` : ''}`; }
     return true;
@@ -12008,7 +12011,7 @@ function cartSound(brand: 'gatekeeper' | 'rocateq', action: string): void {
 function renderTroll(view: HTMLElement): void {
   tx.onStatus = txStatus;
   if (!tx.enabled) {
-    view.innerHTML = `<div class="notice tx-off"><b>Transmit is switched off in Settings.</b> Most Troll tricks transmit, so turn it back on there — the shopping-cart one is phone audio and works regardless.<div class="row" style="margin-top:10px"><button id="tx-settings" class="chip">OPEN SETTINGS</button><button id="tr-cart-only" class="chip">CART · UNLOCK</button></div></div>`;
+    view.innerHTML = `<div class="notice tx-off"><b>Transmit is switched off in Settings.</b> Most Troll tricks transmit, so turn it on there — the shopping-cart one is phone audio and works regardless.<div class="row" style="margin-top:10px"><button id="tx-settings" class="chip">OPEN SETTINGS</button><button id="tr-cart-only" class="chip">CART · UNLOCK</button></div></div>`;
     $('tx-settings').onclick = openTxSettings;
     $('tr-cart-only').onclick = () => cartSound('gatekeeper', 'unlock');
     return;
@@ -12073,8 +12076,10 @@ function renderTroll(view: HTMLElement): void {
   ctl.addEventListener('click', (e) => { const c = (e.target as HTMLElement).closest('.trollcard'); if (c) activeCard = c as HTMLElement; }, true);
   tx.onStatus = (s) => {
     const st = q('#tx-status'); if (st) st.textContent = s;
-    if (tx.active) { (activeCard ?? ctl).appendChild(runStrip); runStrip.hidden = false; }
+    // a refused or failed send stays on screen in the card tapped; only a finished one hides the strip
+    if (tx.active || !s.startsWith('done')) { (activeCard ?? ctl).appendChild(runStrip); runStrip.hidden = false; }
     else runStrip.hidden = true;
+    (runStrip.querySelector('#tx-stop') as HTMLElement).hidden = !tx.active;
   };
 
   $('tr-tesla-us').onclick = () => { tune(315_000_000); tx.teslaChargePort(315_000_000); };
@@ -12183,7 +12188,7 @@ const txGainHtml = () => `<div class="ctlrow"><span class="rl">GAIN</span>${segH
 function renderTx(view: HTMLElement): void {
   tx.onStatus = txStatus;
   if (!tx.enabled) {
-    view.innerHTML = `<div class="notice tx-off"><b>Transmit is switched off in Settings.</b> Turn it back on there when you want to use it.<div class="row" style="margin-top:10px"><button id="tx-settings" class="chip">OPEN SETTINGS</button></div></div>`;
+    view.innerHTML = `<div class="notice tx-off"><b>Transmit is switched off in Settings.</b> Turn it on there when you want to use it.<div class="row" style="margin-top:10px"><button id="tx-settings" class="chip">OPEN SETTINGS</button></div></div>`;
     $('tx-settings').onclick = openTxSettings;
     return;
   }
@@ -12303,14 +12308,14 @@ function renderTx(view: HTMLElement): void {
         : '<div class="caption">No captures. Record raw IQ in the Capture app first; its sidecar carries the frequency to replay on.</div>';
       qa<HTMLButtonElement>('[data-replay]', body).forEach(b => b.onclick = () => { if (!tx.active) void replayCapture(b.dataset.replay!); });
     } else {
-      body.innerHTML = `<input id="a-icao" class="txin" value="A19E43" maxlength="6"><input id="a-me" class="txin" value="58C382C82F4D4A" maxlength="14" style="margin-top:6px"><div class="caption">Mode-S DF17 Extended Squitter · ICAO 24-bit hex + ME 56-bit hex · dummy load only, real airspace is illegal</div><button class="chip primary" id="a-send" style="margin-top:6px;width:100%">▶ SQUITTER</button>`;
+      body.innerHTML = `<input id="a-icao" class="txin" value="" placeholder="ICAO 24-bit hex" maxlength="6"><input id="a-me" class="txin" value="58C382C82F4D4A" maxlength="14" style="margin-top:6px"><div class="caption">Mode-S DF17 Extended Squitter · ICAO 24-bit hex + ME 56-bit hex · dummy load only, real airspace is illegal</div><button class="chip primary" id="a-send" style="margin-top:6px;width:100%">▶ SQUITTER</button>`;
       $('a-send').onclick = () => {
-        const icao = txField('a-icao', 'ICAO address', 0xFFFFFF, true), me = icao === null ? null : txHex('a-me', 'ADS-B ME', 14);
-        if (icao === null || me === null) return;
+        const me = txHex('a-me', 'ADS-B ME', 14);
+        if (me === null) return;
         const meStr = me.padStart(14, '0');
         const meHi = parseInt(meStr.slice(0, 6), 16);
         const meLo = parseInt(meStr.slice(6, 14), 16);
-        tx.adsb(icao, meLo, meHi);
+        tx.adsb(($('a-icao') as HTMLInputElement).value, meLo, meHi);
       };
     }
   };
@@ -12513,6 +12518,7 @@ function renderSettings(view: HTMLElement): void {
     </div></section>
     <section class="sset" id="sec-tx"><div class="sset-h">TRANSMIT</div>
       ${srow('Transmit', 'The transmit apps. Most bands need a license: use a dummy load or an antenna rated for the frequency.', swHtml('tx-toggle', tx.enabled), 'tx enable')}
+      ${srow('Allow protected bands', 'Off: the transmit apps refuse GNSS, aviation, emergency beacon and cellular downlink frequencies. ADS-B needs this on.', swHtml('tx-protected', tx.allowProtected), 'tx protected bands gnss gps aviation adsb cellular override')}
     </section>
     <section class="sset" id="sec-how"><div class="sset-h">HOW IT WORKS</div>${howHtml(over)}</section>
     <section class="sset" id="sec-fw" data-keys="firmware update mayhem stable nightly netrf flash backup restore dfu recovery brick"><div class="sset-h">FIRMWARE</div>${srow('Firmware', 'Update Mayhem, install NetRF, back up and restore the flash, or recover a HackRF that will not start', '<button id="set-fw" class="tog">OPEN</button>')}</section>
@@ -12547,6 +12553,7 @@ function renderSettings(view: HTMLElement): void {
   qa<HTMLButtonElement>('[data-devalert]', view).forEach(b => b.onclick = () => { const c = b.dataset.devalert as DevCat; devAlerts[c] = !devAlerts[c]; saveDevAlerts(); b.classList.toggle('on', devAlerts[c]); b.setAttribute('aria-pressed', String(devAlerts[c])); });
   qa<HTMLButtonElement>('[data-notalert]', view).forEach(b => b.onclick = () => { const c = b.dataset.notalert as NotableCat; notableAlerts[c] = !notableAlerts[c]; saveNotableAlerts(); b.classList.toggle('on', notableAlerts[c]); b.setAttribute('aria-pressed', String(notableAlerts[c])); });
   const tg = q('#tx-toggle'); if (tg) tg.onclick = () => { tx.setEnabled(!tx.enabled); refreshSettings(); };
+  const tp = q('#tx-protected'); if (tp) tp.onclick = () => { tx.setAllowProtected(!tx.allowProtected); refreshSettings(); };
   const fs = q('#fs-toggle'); if (fs) fs.onclick = () => { setFsWanted(!fsOn()); setTimeout(refreshSettings, 300); };
   // the app under Settings redraws at once in the new units
   qa<HTMLButtonElement>('[data-setunits]', view).forEach(b => b.onclick = () => { U.setUnits(b.dataset.setunits as U.UnitSystem); refreshSettings(); if (settingsOver) redraw(settingsOver); });
