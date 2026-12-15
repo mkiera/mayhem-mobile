@@ -57,6 +57,7 @@ import type { HpSnap } from './dsp/hamplus/engine.js';
 import { hpPrefsRestored, hpPrefsSaved, type HpTxRow } from './dsp/hamplus/tracker.js';
 import { hpHeadHtml, hpScanText, hpAutoLabel, HP_AUTO_LABELS, hpListenHtml, hpLiveHtml, hpTilesHtml, hpConvsHtml, hpHeatHtml, hpLogHtml, hpCardHtml, hpPaintTimeline, hpMhz, hpClock, hpCountText, hpExportCsv, HP_SPAN_MS } from './hamplus-ui.js';
 import { HamIdResolver } from './dsp/hamid/resolve.js';
+import { BUILD } from './build-config.js';
 import { loadTalkgroups, loadBrandmeisterRepeaters, lookupWanted, lookupWantedIds, lookupWantedNxdn } from './hamid-net.js';
 import type { CbSnap } from './dsp/cb/engine.js';
 import { CB_CENTER, type CbMode } from './dsp/cb/plan.js';
@@ -2319,7 +2320,7 @@ function renderLauncher(view: HTMLElement): void {
       // each group's name over its tiles: a grid two to a row on a phone, one sideways row when wide (as on iPad)
       return `<div class="lgrp"><div class="gcat" style="--gc:${tint(c)}"><span>${c}</span><small>${apps.length} ${apps.length === 1 ? 'app' : 'apps'}</small></div><div class="lgrp-in">` + apps.map(a => `<button class="tile" data-app="${a.id}" style="--tint:${famColor(a.id)}"><span class="wm">${glyph(a.id, 'currentColor', 84)}</span><div class="tile-top"><span class="badge">${glyph(a.id, 'currentColor', 26)}</span><span class="cat">${a.cat.toUpperCase()}</span></div><div class="tile-title${a.title.length > 12 ? ' long' : ''}">${a.title}</div><div class="tile-blurb" data-blurb="${a.blurb}">${a.blurb}</div></button>`).join('') + '</div></div>';
     }).join('')}</div>
-    <div class="foot"><span id="version">${versionText}</span> · <a id="release-link" href="${releaseUrl}">release</a> · <a href="https://github.com/RocketGod-git/mayhem-mobile">source</a> · GPL-3.0 · a port of <a href="https://github.com/portapack-mayhem/mayhem-firmware">PortaPack Mayhem</a><br>made by <a href="https://rocketgod.dev">RocketGod</a> · The Pirates' Plunder · <a href="https://discord.gg/thepirates">discord.gg/thepirates</a></div></section>`;
+    <div class="foot"><span id="version">${versionText}</span> · <a id="release-link" href="${releaseUrl}">release</a> · <a href="${BUILD.repo}">source</a> · GPL-3.0 · a port of <a href="https://github.com/portapack-mayhem/mayhem-firmware">PortaPack Mayhem</a><br>made by <a href="https://rocketgod.dev">RocketGod</a> · The Pirates' Plunder · <a href="https://discord.gg/thepirates">discord.gg/thepirates</a></div></section>`;
   scope = attach(tunableScope('launch-scope', 70, 90));
   scope.setLabels(centredLabels(state.freq, state.rate));
   wireVolCard(view, 'home');
@@ -5650,7 +5651,7 @@ async function hpLookups(now: number): Promise<void> {
   if (!hpBmRepeaters && hpUi.snap?.tiles.some(t => t.mode === 'DMR')) { hpBmRepeaters = true; void loadBrandmeisterRepeaters(hpRes).then(n => { if (n) refreshHamPlus(true); }); }
   if (now - hpLookAt < 4_000 || !(hpRes.wantedIds.size || hpRes.wanted.size || hpRes.wantedNxdn.size)) return;
   hpLookAt = now;
-  const n = (await lookupWantedIds(hpRes)) + (await lookupWantedNxdn(hpRes)) + (await lookupWanted(hpRes));
+  const n = (BUILD.firebase ? (await lookupWantedIds(hpRes)) + (await lookupWantedNxdn(hpRes)) : 0) + (await lookupWanted(hpRes));
   if (n) refreshHamPlus(true);
 }
 /** The log as a CSV file. */
@@ -12531,7 +12532,7 @@ function renderSettings(view: HTMLElement): void {
       <div class="kv"><span>Offline</span><span id="offline-state">${esc(offlineText)}</span></div>
       <div class="kv"><span>Device</span><span>${state.board ? (radio?.kind === 'rtlsdr' ? state.board : `${state.board} · fw ${state.firmware}`) : 'no radio attached'}</span></div>
       <div class="kv"><span>What it is</span><span>PortaPack Mayhem's receivers ported to run in the browser from raw HackRF IQ over WebUSB</span></div>
-      <div class="kv"><span>Source</span><span><a href="https://github.com/RocketGod-git/mayhem-mobile">github.com/RocketGod-git/mayhem-mobile</a></span></div>
+      <div class="kv"><span>Source</span><span><a href="${BUILD.repo}">${BUILD.repo.replace('https://', '')}</a></span></div>
       <div class="kv"><span>Upstream</span><span><a href="https://github.com/portapack-mayhem/mayhem-firmware">portapack-mayhem/mayhem-firmware</a></span></div>
       <div class="kv"><span>License</span><span>GPL-3.0 (Mayhem-derived)</span></div>
     </div>
@@ -14133,7 +14134,7 @@ function initFullscreen(): void {
 }
 
 // ---- boot -----------------------------------------------------------------------------------------------------
-let versionText = 'dev build', releaseUrl = 'https://github.com/RocketGod-git/mayhem-mobile/releases/tag/latest';
+let versionText = 'dev build', releaseUrl = `${BUILD.repo}/releases/tag/latest`;
 
 // ---- the phone shell: the Android app's bars ---------------------------------------------------------------------
 /** Every app the bar can hold, in the native apps' default order: by what they do (receive, analyze, transmit, tools). */

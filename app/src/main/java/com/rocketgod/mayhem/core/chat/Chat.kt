@@ -124,7 +124,7 @@ object Chat {
     private fun roomShouldRun() = roomWanted && fg && uid.value != null && myName.value != null && profileLoaded.value
 
     private fun reconcile() {
-        if (!::app.isInitialized) return
+        if (!::app.isInitialized || !ChatConfig.enabled) return
         val room = roomShouldRun()
         if (room && roomJobs.isEmpty()) startRoom()
         if (!room && roomJobs.isNotEmpty()) stopRoom()

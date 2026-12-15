@@ -10,7 +10,13 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.rocketgod.mayhem"
+        // A fork sets the mayhem.* keys in gradle.properties to install beside this app without its backend.
+        fun prop(key: String, default: String) = (project.findProperty(key) ?: default).toString()
+        applicationId = prop("mayhem.applicationId", "com.rocketgod.mayhem")
+        manifestPlaceholders["appName"] = prop("mayhem.appName", "@string/app_name")
+        manifestPlaceholders["chatScheme"] = prop("mayhem.chatScheme", "mayhemchat")
+        buildConfigField("boolean", "CHAT_ENABLED", prop("mayhem.chat", "true"))
+        buildConfigField("String", "UPDATE_REPO", "\"${prop("mayhem.updateRepo", "RocketGod-git/mayhem-mobile")}\"")
         minSdk = 26
         targetSdk = 37
         // Both CI workflows set VERSION_CODE from one clock (minutes since 2026-01-01 UTC), so the newer of a

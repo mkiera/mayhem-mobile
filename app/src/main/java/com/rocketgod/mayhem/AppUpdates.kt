@@ -31,7 +31,7 @@ import java.net.URL
  * release asks again.
  */
 object AppUpdates {
-    private const val REPO = "RocketGod-git/mayhem-mobile"
+    private const val REPO = BuildConfig.UPDATE_REPO
     private const val PREFS = "mayhem"
     private const val KEY_SKIPPED = "update_skipped"
 
@@ -63,6 +63,7 @@ object AppUpdates {
 
     /** Call once per launch. Never blocks the UI, needs no Google account; the dialog appears only if something is newer. */
     fun check(ctx: Context) {
+        if (REPO.isEmpty()) { Diag.log("updates: no release feed in this build"); return }
         val fromPlay = installedByPlay(ctx)
         if (fromPlay) { Diag.log("updates: installed from Play, which updates it"); return }
         CoroutineScope(Dispatchers.IO).launch {

@@ -138,6 +138,7 @@ fun ChatScreen() {
     // opaque, and nothing under it takes a touch
     Column(Modifier.fillMaxSize().background(if (Palette.glass) Glass.paneSolid else Palette.paper).pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }.imePadding()) {
         when {
+            !ChatConfig.enabled -> { ChatBar(null); Notice(ChatConfig.OFF) }
             uid != null && banned -> { ChatBar(null); Notice("You can't use Chat") }
             uid == null || name == null -> SignInScreen(signedIn = uid != null, loading = uid != null && !loadedProfile)
             else -> Room(uid!!, name!!)

@@ -11,6 +11,7 @@ import {
   type Action, type Msg, type Provider, type Roles,
 } from './chat.js';
 import { CHAT_CONFIG } from './chat-config.js';
+import { BUILD } from './build-config.js';
 
 const READ_KEY = 'mm.chat.read', BLOCK_KEY = 'mm.chat.blocked', PHOTO_KEY = 'mm.chat.photos';
 const GSI_SRC = 'https://accounts.google.com/gsi/client';
@@ -89,6 +90,7 @@ let latestKey: string | null = null;
 let visBound = false;
 /** One cheap stream on the newest message while signed in, the app is in front and Chat is closed. */
 export function watchUnread(): void {
+  if (!BUILD.firebase) return;
   if (!visBound) { visBound = true; document.addEventListener('visibilitychange', () => watchUnread()); }
   const want = !!cl().auth && !document.hidden && !chatOpen();
   if (!want) { unreadStop?.(); unreadStop = null; if (!cl().auth) setDot(false); return; }
@@ -150,10 +152,19 @@ function build(): void {
 
 /** The screen to show: sign-in, banned, or the room. */
 async function route(): Promise<void> {
+  if (!BUILD.firebase) { showOff(); return; }
   const c = cl();
   if (!c.auth) { showSignIn(); return; }
   if (!c.auth.name) { showSignIn(); void checkProfile(); return; }
   await enterRoom();
+}
+
+function showOff(): void {
+  card!.replaceChildren();
+  card!.appendChild(head('CHAT').bar);
+  const body = el('div', 'csign');
+  body.appendChild(el('p', '', 'Chat is not available in this build'));
+  card!.appendChild(body);
 }
 
 function head(title: string): { bar: HTMLElement; fill: HTMLElement } {
