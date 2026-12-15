@@ -124,7 +124,19 @@ fun Lamp(label: String, c: Color, blink: Boolean = false) {
 fun radioUp(): Boolean = RadioStatus.connected
 
 @Composable
-fun ListenLamp() { if (radioUp()) Lamp("LISTENING", Palette.accent2, blink = true) else Lamp("NO RADIO", Palette.muted) }
+fun NoRadioLamp() = Lamp("NO RADIO", Palette.muted)
+
+@Composable
+fun ListenLamp() { if (radioUp()) Lamp("LISTENING", Palette.accent2, blink = true) else NoRadioLamp() }
+
+const val DASH = "—"
+const val NO_RADIO_HINT = "plug in a HackRF or RTL-SDR"
+
+fun dashText(up: Boolean, text: String, label: String = ""): String = if (up) text else if (label.isEmpty()) DASH else "$label $DASH"
+
+fun orDash(text: String, label: String = ""): String = dashText(radioUp(), text, label)
+
+fun liveFrac(frac: Float): Float = if (radioUp()) frac else 0f
 
 /**
  * The glowing digits across the card's whole width, and a warning under them when the radio can't reach the
@@ -465,7 +477,7 @@ fun FreqCard(
                 else -> FreqDigits(freq, true, accent, false, glow = accent, modifier = Modifier.fillMaxWidth(), onTune = null)
             }
         }
-        LedMeter(if (!radioMeter || radioUp()) meter else 0f, accent, Modifier.fillMaxWidth().padding(top = d.dp(6f)), tick = tick)
+        LedMeter(if (radioMeter) liveFrac(meter) else meter, accent, Modifier.fillMaxWidth().padding(top = d.dp(6f)), tick = tick)
         if (scale.isNotEmpty()) BoxWithConstraints(Modifier.fillMaxWidth().height(d.dp(12f)).padding(top = 2.dp)) {
             val w = maxWidth
             for ((at, label) in scale) {
