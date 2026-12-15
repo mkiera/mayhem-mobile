@@ -19,13 +19,13 @@
   <main>
     <h1>MAYHEM CHAT</h1>
     <p id="say">Finishing sign-in, one moment.</p>
-    <a id="back" href="mayhemchat://apple">Return to Mayhem</a>
+    <a id="back" href="mayhemforkchat://apple">Return to Mayhem</a>
   </main>
   <script>
     // Sign in with Apple comes back here. In the web app's popup, Apple's own script finishes the sign-in, so this
     // page does nothing. Opened any other way (the Android app's browser tab), it hands the result to the app.
     (function () {
-      var target = 'mayhemchat://apple' + (location.hash || '');
+      var target = 'mayhemforkchat://apple' + (location.hash || '');
       document.getElementById('back').href = target;
       if (window.opener) { document.getElementById('say').textContent = 'You can close this window.'; return; }
       if (location.hash) location.replace(target);
