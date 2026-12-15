@@ -13502,6 +13502,7 @@ async function connect(dev?: USBDevice): Promise<void> {
   // decoder went deaf until you reconnected.
   if (connecting) return;
   connecting = true;
+  let opened = false, failed = false;
   hideHint();                       // a fresh attempt clears a stale hint from the last one
   try {
     // A device this origin was already granted skips the chooser (and works without a click gesture).
@@ -13529,7 +13530,7 @@ async function connect(dev?: USBDevice): Promise<void> {
         setStatus('RTL-SDR support is not ready yet', false);
         return;
       }
-      await connectRtl(d, events); return;
+      await connectRtl(d, events); opened = true; return;
     }
     const r = new HackRf(d, {
       ...events,
@@ -13557,7 +13558,7 @@ async function connect(dev?: USBDevice): Promise<void> {
     refreshLauncherLimits();
     applyLauncherView();          // now we know how wide it can go, show the whole band rather than a slice
     await r.open();
-    radioOpened = d;
+    radioOpened = d; opened = true;
     btn.textContent = 'DISCONNECT'; syncRadioPanel();
     hideHint();                     // claimed — any "device busy / not found" hint is now stale
     await r.run();
@@ -13566,10 +13567,12 @@ async function connect(dev?: USBDevice): Promise<void> {
     log(`connect failed: ${err.message}`);
     setStatus(err.name === 'NotFoundError' ? 'no device chosen' : `error: ${err.message}`, false);
     showHint(err);
+    failed = true;
   } finally {
     connecting = false;
     btn.textContent = 'CONNECT';
-    setStatus(state.board ? `${state.board} disconnected` : 'disconnected', false);
+    // a call that never opened a radio, or that failed, keeps the status it set (error, PortaPack, RTL-SDR not ready)
+    if (opened && !failed) setStatus(state.board ? `${state.board} disconnected` : 'disconnected', false);
     radio = null; radioDev = null;
     refreshLauncherLimits();
     syncRadioPanel();
