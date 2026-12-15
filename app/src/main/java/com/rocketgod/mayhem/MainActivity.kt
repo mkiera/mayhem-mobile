@@ -18,6 +18,7 @@ import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
@@ -49,12 +50,21 @@ import kotlinx.coroutines.launch
  * or already-attached at launch via enumeration + a permission request), then runs [HackRfOne] on its own
  * thread. Everything after "IQ is flowing" is [com.rocketgod.mayhem.core.SdrEngine] + the Compose screen.
  */
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), Geo.Asker {
     private val status get() = RadioConnection.status
     private val connected get() = RadioConnection.connected
     private var rxThread: Thread?
         get() = RadioConnection.rxThread
         set(v) { RadioConnection.rxThread = v }
+    private val locationOff = MutableStateFlow(false)
+    private var askTapped = false
+    private val locationAsk = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
+        Geo.start(this); geoFollow()
+        // Android answers a refused-for-good ask at once, with no dialog: only the app's settings can allow it then
+        if (askTapped && !Geo.granted(this) && r.keys.none { shouldShowRequestPermissionRationale(it) }) locationOff.value = true
+        askTapped = false
+    }
+    override fun askLocation(perms: Array<String>, tapped: Boolean) { askTapped = tapped; locationAsk.launch(perms) }
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
@@ -192,6 +202,14 @@ class MainActivity : ComponentActivity() {
             val st by status.collectAsState()
             val c by connected.collectAsState()
             MayhemScreen(status = st, connected = c)
+            val off by locationOff.collectAsState()
+            if (off) com.rocketgod.mayhem.ui.LocationOffDialog(
+                onSettings = {
+                    locationOff.value = false
+                    runCatching { startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.fromParts("package", packageName, null))) }
+                        .onFailure { Diag.log("location: could not open the app settings (${it.message})") }
+                },
+                onDismiss = { locationOff.value = false })
             val report by crash.collectAsState()
             report?.let { r ->
                 com.rocketgod.mayhem.ui.CrashDialog(CrashReport.headline(r),
@@ -311,11 +329,6 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) hideStatusBar()
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 7) { Geo.start(this); geoFollow() }
     }
 
     override fun onNewIntent(intent: Intent) {
