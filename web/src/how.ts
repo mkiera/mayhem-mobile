@@ -34,6 +34,8 @@ export const HOW: Record<string, [string, string, string]> = {
   spectrum: ['A bench spectrum analyzer: RBW and VBW, four traces (live, max and min hold, average), four markers with delta and peak search, channel power, occupied bandwidth, ACPR, the noise floor and a persistence display. Spans wider than the radio are swept. ZERO SPAN stays on one frequency and shows its amplitude, frequency and phase over time.', 'any span the radio reaches', 'Set the gain in RADIO: Spectrum holds it, so the levels mean the same from one minute to the next. The dBm scale is approximate.'],
   analyzer: ['Catches bursts in the span and takes them apart: the envelope, the FM, the pulses and the bits, with the modulation and the protocol when one is known. COMPARE lines up several captures field by field.', 'any frequency the radio reaches', 'Press a remote a few times near the antenna: each press is its own burst.'],
   liveeye: ['A live eye diagram of the tuned signal: the symbols folded onto each other as it plays, older traces fading, with its I×Q beside it. The modulation (OOK, ASK, FSK) and the symbol rate are read the way the Analyzer reads a burst, then a clock follows the edges and shows LOCKED, HOLDING between bursts, or SEARCHING with the reason. Either can be set by hand.', 'any frequency the radio reaches', 'Tap the signal on the waterfall: the eye opens wide when the clock is locked, and closes as noise or a wrong rate smears it.'],
+  duplex: ['A scalar network analyzer on a radio that sends and receives at once, one tone stepped across the band and measured at every step. SWR (S11) reads an antenna through a return-loss bridge, for its resonance, SWR and 2:1 bandwidth. THRU (S21) measures a filter, cable or amplifier, for its insertion loss and -3 dB passband. SELF-TEST checks the analyzer with nothing on the air.', '70 MHz to 6 GHz, ham band presets from 2 m to 5 cm, needs a PlutoSDR', 'Calibrate first, CAL OPEN with nothing on the bridge for SWR, CAL THRU with a plain cable for THRU, then connect the antenna or the device.'],
+  doppler: ['A Doppler radar on a radio that sends and receives at once: the transmitter holds one tone and the receiver hears its echoes. Anything moving turns its echo\'s phase, the orb traces it and the waterfall shows its speed toward or away.', '915, 2450 or 5800 MHz, needs a PlutoSDR', 'An antenna on each port. Keep clear for two seconds after START while it learns what is still, then wave a hand.'],
   lookingglass: ['Sweeps a range far wider than one view to show what is active across it.', 'any range the radio reaches', 'A HackRF sweeps hundreds of MHz at a time.'],
   search: ['Steps through a range and lists the frequencies that come alive; tap one to listen.', 'any range', ''],
   capture: ['Records raw IQ into this browser\'s storage, with a .txt sidecar, to download or study later in SDR#, GNU Radio or similar, or to send again from Transmit, Replay.', 'any frequency · up to the radio\'s sample rate', '2 Msps of 8-bit IQ is about 4 MB a second.'],
@@ -43,11 +45,13 @@ export const HOW: Record<string, [string, string, string]> = {
 
 /** The apps that only work on a HackRF (the HOW row's badge). */
 export const NEEDS_HACKRF = ['btle', 'wlan', 'transmit', 'troll'];
+export const NEEDS_PLUTO = ['duplex', 'doppler'];
 
 /** The field notes: the things people ask about. */
 export const TIPS: [string, string][] = [
   ['Browsers', 'Chrome or Edge on Android phones, Windows, macOS and Linux: the same web app runs everywhere. iPhone, iPad and Firefox have no WebUSB; on Android phones the app on Google Play is the recommended route.'],
   ['RTL-SDR', 'Receive only, up to 1.766 GHz and 2.4 Msps. Below 24 MHz only on an RTL-SDR Blog V3 or V4; transmit and Bluetooth need a HackRF.'],
+  ['Network RTL-SDR', 'An RTL-SDR shared with rtl_tcp on another computer works through a secure WebSocket bridge (tools/rtl-tcp-bridge in the source). Enter its wss:// address under NETWORK in RADIO.'],
   ['Power', 'A HackRF Pro can draw more than a phone\'s OTG port supplies: use a powered OTG hub if RX reads all zeros.'],
   ['Reading LOG', 'iqRMS ≈ 0.85 with dcI = dcQ ≈ 0.6 means all-zero buffers: cable, power, or a PortaPack not in HackRF mode.'],
   ['Faves', 'Tap ☆ beside the digits to keep a frequency; FAVES in the top bar brings it back in its own app, as it was heard.'],
