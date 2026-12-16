@@ -12381,10 +12381,8 @@ async function replayCapture(name: string): Promise<void> {
   } catch (e) { txStatus(`${name}: ${(e as Error).message}`); }
 }
 function openTxSettings(): void {
-  open('settings');
-  const sec = q<HTMLElement>('#sec-tx'); if (!sec) return;
-  if (sec.classList.contains('fold')) q<HTMLElement>('.sset-h', sec)?.click();
-  sec.scrollIntoView({ block: 'start' });
+  openSettings('tx');
+  $('setview').scrollTop = 0;
 }
 function txField(id: string, name: string, max: number, hex = false, min = 0): number | null {
   const v = ($(id) as HTMLInputElement).value.trim();
