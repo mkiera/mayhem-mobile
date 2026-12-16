@@ -3,15 +3,11 @@ import { openKeypad, FREQ_UNITS, freqAuto } from './keypad.js';
 import { bbFor, HackRf, HACKRF_FILTERS, isHackRf, isMayhemSerial, MAYHEM_SERIAL_FILTER } from './hackrf.js';
 import { RTL_MAX_GAIN_DB, RTLSDR_FILTERS, RTLSDR_READY, RtlSdr, isRtlSdr } from './rtlsdr.js';
 import { PlutoSdr, PLUTO_FILTERS, isPluto } from './pluto.js';
-import { BridgeError, RtlTcpRadio } from './rtltcp-radio.js';
-import { UNREACHABLE, bridgeUrlProblem, bridgeWhere, localNetworkNote } from './rtltcp.js';
 /** Every radio the chooser offers: HackRF (and a PortaPack in Mayhem mode), RTL-SDR, and Pluto. */
 const radioFilters = (): USBDeviceFilter[] => [...HACKRF_FILTERS, MAYHEM_SERIAL_FILTER, ...(RTLSDR_READY ? RTLSDR_FILTERS : []), ...PLUTO_FILTERS];
 /** A radio with one RF gain rather than a HackRF's LNA, VGA and amp: a dongle, or a Pluto's AD936x. */
 const oneGain = () => radio?.kind === 'rtlsdr' || radio?.kind === 'pluto';
 const plutoRadio = (): PlutoSdr | null => (radio && radio.kind === 'pluto' ? radio as PlutoSdr : null);
-/** An RTL-SDR on USB or on the network (rtl_tcp): the same radio to every app. */
-type RtlLike = RtlSdr | RtlTcpRadio;
 import { appHidden, duplexAppsHidden, txAppsHidden } from './app-visibility.js';
 import { APP_NEEDS, RATE_CHOICES, blockedBecause, canSample, canTune, cleanWidest, nearestRate, whyNot, type Radio } from './radio.js';
 import type { Gap } from './delivery.js';
@@ -767,7 +763,7 @@ function refreshAgcChip(): void {
 function setAgc(on: boolean): void {
   state.agc = on;
   // The app's AGC and the tuner's own cannot both drive one knob: handing it to the app takes it from the tuner.
-  const rtl = on && radio && radio.kind === 'rtlsdr' ? radio as RtlLike : null;
+  const rtl = on && radio && radio.kind === 'rtlsdr' ? radio as RtlSdr : null;
   if (rtl) rtl.tunerAgc = false;
   const pl = on ? plutoRadio() : null;
   if (pl) pl.hwAgc = false;
@@ -778,7 +774,7 @@ const userAgc = (on: boolean) => { setAgc(on); saveGains(); };
 /** Manual LNA / VGA taps switch the AGC off so the user's setting sticks. */
 const manualGains = (lna: number, vga: number, amp: boolean) => {
   if (state.agc) log('gain set by hand, so the automatic gain is off — tap AGC to hand it back');
-  const rtl = radio && radio.kind === 'rtlsdr' ? radio as RtlLike : null;
+  const rtl = radio && radio.kind === 'rtlsdr' ? radio as RtlSdr : null;
   if (rtl?.tunerAgc) { rtl.tunerAgc = false; log('gain set by hand, so the tuner AGC is off'); }
   const pl = plutoRadio();
   if (pl?.hwAgc) { pl.hwAgc = false; log('gain set by hand, so the Pluto\'s own AGC is off'); }
@@ -4937,7 +4933,7 @@ function hfdlWatched(): number[] {
 /** Why nothing will decode on HFDL with this radio ('' when it reaches HF): a cause the radio itself states. */
 function hfdlWhy(): string {
   if (!radio || hfdlReach()) return '';
-  const rtl = radio.kind === 'rtlsdr' ? radio as RtlLike : null;
+  const rtl = radio.kind === 'rtlsdr' ? radio as RtlSdr : null;
   if (rtl && radio.caps.directSampling && !rtl.directSamplingAllowed) return `${radio.label} reaches HF by direct sampling, and direct sampling is off. Turn it on in Settings, RADIO.`;
   return `${radio.label} cannot tune HF, it starts at ${(radio.limits.minHz / 1e6).toFixed(0)} MHz. Nothing will decode here. A HackRF, an RTL-SDR Blog V4 or an R820T dongle with direct sampling reaches HF.`;
 }
@@ -5870,7 +5866,7 @@ const hpRate = () => radioCan(hpUi.span) ? hpUi.span : radioCan(2_400_000) ? 2_4
 const hpSend = (m: Record<string, unknown>) => worker?.postMessage({ type: 'hamplus', ...m });
 /** The attached radio's own spurs: an RTL-SDR with an R820T or R828D tuner makes one at each harmonic of its 28.8 MHz
  *  reference. A HackRF's are not measured yet, so none is assumed. */
-const hpOwnSpurStep = () => radio?.kind === 'rtlsdr' && (radio as RtlLike).tuner.startsWith('R82') ? 28_800_000 : 0;
+const hpOwnSpurStep = () => radio?.kind === 'rtlsdr' && (radio as RtlSdr).tuner.startsWith('R82') ? 28_800_000 : 0;
 const hpPushPrefs = () => hpSend({ cmd: 'prefs', prefs: hpUi.prefs, labels: hpUi.labels });
 const hpPushParams = () => hpSend({ cmd: 'params', params: { mode: hpUi.mode, volume: hpUi.audioOn ? hpUi.gain : 0 } });
 let hpAuto: FleetAuto | null = null, hpAutoSig = '', hpAutoSaved = 0;
@@ -12330,7 +12326,7 @@ function toggleBiasTee(): void {
 /** Put the bias tee where the UI says it is, on whichever radio is connected. */
 function applyBiasTee(on: boolean): void {
   state.biast = on;
-  if (radio?.kind === 'rtlsdr') void (radio as RtlLike).setBiasTee(on);
+  if (radio?.kind === 'rtlsdr') void (radio as RtlSdr).setBiasTee(on);
   else if (radio?.kind === 'hackrf') (radio as HackRf).biasT = on;
   refreshGainUi(); syncRadioPanel();
 }
@@ -12601,7 +12597,7 @@ function thisAppRows(app: AppId | null): string {
  * to, its rate and gain, and badges for HF READY, BIAS-T ON, AMP +14 and MUTED. An RTL-SDR shows its tuner.
  */
 function radioCardHtml(line: string): string {
-  const rtl = radio?.kind === 'rtlsdr', tuner = rtl ? (radio as RtlLike).tuner : '';
+  const rtl = radio?.kind === 'rtlsdr', tuner = rtl ? (radio as RtlSdr).tuner : '';
   const head = `<div class="rc-head"><i class="rc-dot"></i><b>${radio ? esc(radio.label.toUpperCase()) : 'NO RADIO'}</b>${tuner ? `<span class="rc-badge">${esc(tuner)}</span>` : ''}</div>`;
   if (!radio) return head + `<small>${esc(line)}</small>`;
   const gain = state.agc ? 'AGC' : rtl ? `${rtlGainDb()} dB` : `${state.lna}/${state.vga} dB`;
@@ -14167,87 +14163,6 @@ async function connectPluto(d: USBDevice, events: { onIq: (b: Int8Array) => void
   await r.run();
 }
 
-/** The rtl_tcp bridge address typed in RADIO, NETWORK. */
-const NET_URL_KEY = 'mm.rtltcp.url';
-function netUrl(): string { try { return localStorage.getItem(NET_URL_KEY) ?? ''; } catch { return ''; } }
-function setNetUrl(u: string): void { try { localStorage.setItem(NET_URL_KEY, u.trim()); } catch { /* blocked */ } }
-/** The last network connect's outcome, shown under the address. */
-let netNote = '';
-const netRadio = (): RtlTcpRadio | null => (radio instanceof RtlTcpRadio ? radio : null);
-
-/**
- * Use an RTL-SDR on the network, through the WebSocket bridge at [url]. A USB radio running now stops first. A dropped
- * link ends the session like an unplugged radio, and says why.
- */
-async function connectNet(url: string): Promise<void> {
-  const problem = bridgeUrlProblem(url, location.protocol);
-  if (problem) { netNote = problem; void drawRadioList(); return; }
-  setNetUrl(url);
-  radioUserOff = false;
-  if (radio) await radioRelease();
-  if (connecting || radio) return;
-  connecting = true;
-  hideHint();
-  const btn = $<HTMLButtonElement>('connect');
-  const where = bridgeWhere(url);
-  netNote = `Connecting to ${where}…`;
-  setStatus(netNote, false);
-  void drawRadioList();
-  let r: RtlTcpRadio | null = null;
-  try {
-    await ensureAudio();
-    const w = ensureWorker();
-    r = new RtlTcpRadio(url, {
-      onIq: (buf: Int8Array) => { duplexTap?.(buf); w.postMessage({ type: 'iq', buf: buf.buffer }, [buf.buffer]); },
-      onGap: (g: Gap) => { duplexGap?.(); w.postMessage({ type: 'gap', ...g }); },
-      onLog: log,
-      onStatus: s => {
-        ackTune(s);
-        const newBoard = state.board !== r!.label;
-        state.board = r!.label; state.firmware = r!.tuner; setStatus(s, true); if (!state.app) $('sub').textContent = r!.label;
-        if (newBoard && state.app === 'lora') loraRecall();
-      },
-    });
-    r.targetFreqHz = spanCenter();
-    r.targetRateHz = nearestRate(r.limits, state.rate);
-    r.setGain(state.lna, state.vga, state.amp);
-    r.ppm = savedNetPpm(where);
-    state.biast = false;   // rtl_tcp starts with the bias tee off; keep the UI honest
-    radio = r;
-    refreshLauncherLimits();
-    applyLauncherView();
-    if (r.targetRateHz !== state.rate) { state.rate = r.targetRateHz; worker?.postMessage({ type: 'config', rate: state.rate }); refreshReadout(); }
-    await r.open();
-    netNote = '';
-    btn.textContent = 'DISCONNECT'; syncRadioPanel(); void drawRadioList();
-    await r.run();
-    netNote = r.endReason;
-  } catch (e) {
-    const err = e as Error;
-    netNote = r?.stopped ? '' : err instanceof BridgeError ? err.message : `Could not connect: ${err.message}`;
-    if (netNote === UNREACHABLE) netNote += localNetworkNote(await localNetworkState());
-    log(`network connect failed: ${err.message}`);
-  } finally {
-    connecting = false;
-    btn.textContent = 'CONNECT';
-    setStatus(netNote ? `network radio disconnected · ${netNote}` : 'network radio disconnected', false);
-    if (netNote) showNetHint(netNote);
-    if (radio === r) radio = null;
-    refreshLauncherLimits();
-    syncRadioPanel(); void drawRadioList();
-  }
-}
-async function localNetworkState(): Promise<string> {
-  try { return (await navigator.permissions.query({ name: 'local-network-access' as PermissionName })).state; } catch { return ''; }
-}
-/** The network radio's trouble in the hint box, where a USB connect's trouble goes. */
-function showNetHint(text: string): void {
-  const box = $('hint');
-  box.textContent = text; box.hidden = false;
-  if (hintTimer) clearTimeout(hintTimer);
-  hintTimer = window.setTimeout(hideHint, 15_000);
-}
-
 /** The radio the last CONNECT went for, so a failure names the right one. */
 let lastTried: USBDevice | undefined;
 /** Platform-specific help when WebUSB can't see or claim the HackRF. */
@@ -14749,26 +14664,10 @@ async function drawRadioList(): Promise<void> {
       + (on ? '<span class="rp-inuse">IN USE</span>' : `<button class="chip primary" data-rpuse="${i}">USE</button>`)
       + `<button class="chip" data-rpforget="${i}" title="this site forgets the radio; the chooser asks again next time">FORGET</button></div>`;
   }).join('');
-  const net = netRadio(), live = !!net?.running;
-  const netMsg = live && net ? `Connected to ${bridgeWhere(net.url)} · ${net.tuner || 'RTL-SDR'}` : net ? `Connecting to ${bridgeWhere(net.url)}…` : netNote;
-  const netRow = `<div class="rp-devs rp-net"><div class="rp-devh"><b>NETWORK</b><small>An RTL-SDR on another computer, shared with rtl_tcp through a WebSocket bridge. While connected, a radio on USB is left alone.</small></div>`
-    + `<div class="rp-dev ${live ? 'on' : ''}"><i></i><input id="rp-net-url" class="txin" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="wss://host:port/path" aria-label="Bridge address" value="${escapeAttr(net?.url ?? netUrl())}"${net ? ' disabled' : ''}>`
-    + (net ? '<button class="chip" data-rpnetoff>DISCONNECT</button>' : '<button class="chip primary" data-rpnet>CONNECT</button>') + '</div>'
-    + (netMsg ? `<small class="rp-netmsg${!net ? ' bad' : ''}">${esc(netMsg)}</small>` : '') + '</div>';
-  const was = q<HTMLInputElement>('#rp-net-url', box), typing = !!was && document.activeElement === was, caret = typing ? [was!.selectionStart, was!.selectionEnd] : null;
-  box.innerHTML = `<div class="rp-devs"><div class="rp-devh"><b>RADIOS</b><small>${ds.length ? 'plugged in and allowed on this site · USE switches with no chooser' : 'none allowed on this site yet'}</small><button class="chip" data-rpadd>ADD A RADIO</button></div>${rows}</div>${netRow}`;
-  const urlIn = q<HTMLInputElement>('#rp-net-url', box);
-  if (urlIn && typing) { urlIn.focus({ preventScroll: true }); try { urlIn.setSelectionRange(caret![0], caret![1]); } catch { /* a url field may refuse a range */ } }
-  if (urlIn) {
-    urlIn.oninput = () => setNetUrl(urlIn.value);
-    urlIn.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); void connectNet(urlIn.value); } };
-  }
+  box.innerHTML = `<div class="rp-devs"><div class="rp-devh"><b>RADIOS</b><small>${ds.length ? 'plugged in and allowed on this site · USE switches with no chooser' : 'none allowed on this site yet'}</small><button class="chip" data-rpadd>ADD A RADIO</button></div>${rows}</div>`;
   box.onclick = async e => {
     const t = e.target as HTMLElement;
     const use = t.closest<HTMLElement>('[data-rpuse]'), fg = t.closest<HTMLElement>('[data-rpforget]');
-    if (!t.closest('button')) return;
-    if (t.closest('[data-rpnet]')) { await connectNet(urlIn?.value ?? ''); return; }
-    if (t.closest('[data-rpnetoff]')) { disconnectRadio(); return; }
     if (use) await useRadio(ds[Number(use.dataset.rpuse)]);
     else if (fg) {
       const d = ds[Number(fg.dataset.rpforget)];
@@ -14798,7 +14697,7 @@ function closeRadioPanel(): void {
   $('radiomodal').hidden = true; $('radioview').innerHTML = ''; radioPanelKey = '';
   refreshShell();
 }
-const rtlRadio = (): RtlLike | null => (radio && radio.kind === 'rtlsdr' ? radio as RtlLike : null);
+const rtlRadio = (): RtlSdr | null => (radio && radio.kind === 'rtlsdr' ? radio as RtlSdr : null);
 const hackRadio = (): HackRf | null => (radio && radio.kind === 'hackrf' ? radio as HackRf : null);
 const mhzTxt = (hz: number) => `${+(hz / 1e6).toFixed(3)} MHz`;
 const msps = (hz: number) => `${+(hz / 1e6).toFixed(3)} Msps`;
@@ -14811,15 +14710,13 @@ function drawRadioPanel(): void {
   const view = $('radioview'), top = view.scrollTop;
   radioPanelKey = radioPanelKeyNow();
   if (!radio) {
-    view.innerHTML = `<section class="controls settings-page"><div class="radiocard"><div><b>NO RADIO</b><small>Plug in a HackRF, a PortaPack in HackRF mode, or an RTL-SDR to see what it can be set to, or connect to an RTL-SDR on your network below.</small></div><button id="rp-connect" class="act">CONNECT</button></div><div id="rp-radios"></div></section>`;
+    view.innerHTML = `<section class="controls settings-page"><div class="radiocard"><div><b>NO RADIO</b><small>Plug in a HackRF, a PortaPack in HackRF mode, or an RTL-SDR to see what it can be set to.</small></div><button id="rp-connect" class="act">CONNECT</button></div><div id="rp-radios"></div></section>`;
     q<HTMLElement>('#rp-connect', view)!.onclick = () => { radioUserOff = false; $('connect').click(); };
     void drawRadioList();
     return;
   }
   const c = radio.caps, rtl = rtlRadio(), hrf = hackRadio(), pl = plutoRadio();
-  const nr = netRadio();
-  const sub = nr ? `${nr.label} · tuner ${nr.tuner || '?'}${nr.gainSteps ? ` · ${nr.gainSteps} gain steps` : ''}`
-    : rtl ? `${rtl.label} · tuner ${rtl.tuner || '?'}`
+  const sub = rtl ? `${rtl.label} · tuner ${rtl.tuner || '?'}`
     : pl ? `${pl.hwModel || pl.label}${pl.firmware ? ` · fw ${pl.firmware}` : ''} · ${mhzTxt(pl.limits.minHz)} to ${(pl.limits.maxHz / 1e9).toFixed(1)} GHz`
     : `${state.board || 'HackRF'}${state.firmware ? ` · fw ${state.firmware}` : ''}`;
   const range = (id: string, min: number, max: number, step: number, v: number) => `<input id="${id}" type="range" min="${min}" max="${max}" step="${step}" value="${v}">`;
@@ -14941,19 +14838,10 @@ function savedPpm(d: USBDevice, rtl: boolean): number {
     return v === null ? 0 : clampPpm(Number(v)) || 0;
   } catch { return 0; }
 }
-/** A network radio's correction is kept for its bridge address, as a USB radio's is for its serial number. */
-const netPpmKey = (where: string) => `mm.ppm.net.${where}`;
-function savedNetPpm(where: string): number {
-  try { const v = localStorage.getItem(netPpmKey(where)); return v === null ? 0 : clampPpm(Number(v)) || 0; } catch { return 0; }
-}
 function setRadioPpm(v: number): void {
   if (!radio || !Number.isFinite(v)) return;
   radio.ppm = clampPpm(v);
-  const net = netRadio();
-  try {
-    if (radioDev) localStorage.setItem(ppmKeyOf(radioDev), String(radio.ppm));
-    else if (net) localStorage.setItem(netPpmKey(bridgeWhere(net.url)), String(radio.ppm));
-  } catch { /* ignore */ }
+  try { if (radioDev) localStorage.setItem(ppmKeyOf(radioDev), String(radio.ppm)); } catch { /* ignore */ }
   const p = q<HTMLInputElement>('#rp-ppm'); if (p) p.value = String(radio.ppm);
   log(`frequency correction ${radio.ppm > 0 ? '+' : ''}${radio.ppm} ppm`);
 }
